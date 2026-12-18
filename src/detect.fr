@@ -1,0 +1,394 @@
+//! Terminal detection, color capability probing, Windows VT enabling, and
+//! window size queries.
+
+use std::io::{self, IsTerminal};
+
+/// A standard terminal stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Stream {
+    Stdin,
+    Stdout,
+    Stderr,
+}
+
+/// User-level preference for emitting ANSI colors (commonly bound to `--color`).
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum ColorChoice {
+    /// Emit colors when the target stream is a color-capable terminal (or
+    /// forced via `CLICOLOR_FORCE` / `FORCE_COLOR`), unless `NO_COLOR` is set.
+    Auto,
+    /// Always emit ANSI colors (still enables Windows VT processing).
+    Always,
+    /// Never emit ANSI colors.
+    Never,
+}
+
+impl ColorChoice {
+    /// Parses `"auto"`, `"always"`, or `"never"` (case-insensitive).
+    pub fn parse(s: &str) -> Result<ColorChoice, String> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(ColorChoice::Auto),
+            "always" => Ok(ColorChoice::Always),
+            "never" => Ok(ColorChoice::Never),
+            _ => Err(format!(
+                "invalid color choice '{}': expected 'auto', 'always', or 'never'",
+                s
+            )),
+        }
+    }
+}
+
+/// Detected ANSI color support level for a terminal stream.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum ColorLevel {
+    /// No ANSI color escape sequences should be emitted.
+    None,
+    /// Standard 16 ANSI colors (SGR 30..37, 90..97).
+    Ansi16,
+    /// 256-color indexed palette (SGR 38;5;n).
+    Ansi256,
+    /// 24-bit RGB truecolor (SGR 38;2;r;g;b).
+    TrueColor,
+}
+
+impl ColorLevel {
+    /// Returns `true` if at least 16-color ANSI output is supported.
+    pub fn has_color(self) -> bool {
+        self != ColorLevel::None
+    }
+
+    /// Returns `true` if 256-color output is supported.
+    pub fn has_256(self) -> bool {
+        self == ColorLevel::Ansi256 || self == ColorLevel::TrueColor
+    }
+
+    /// Returns `true` if 24-bit RGB truecolor output is supported.
+    pub fn has_truecolor(self) -> bool {
+        self == ColorLevel::TrueColor
+    }
+}
+
+/// Returns `true` if `stream` is attached to an interactive terminal (TTY).
+pub fn is_terminal(stream: Stream) -> bool {
+    match stream {
+        Stream::Stdin => platform::is_stdin_terminal(),
+        Stream::Stdout => io::stdout().is_terminal(),
+        Stream::Stderr => io::stderr().is_terminal(),
+    }
+}
+
+/// Enables ANSI / Virtual Terminal escape sequence processing on Windows
+/// consoles for `stdout` and `stderr`. Returns `true` if ANSI output is
+/// supported (always `true` on Unix; on Windows returns `true` if VT
+/// processing is enabled on at least one output console or if running under a
+/// VT-aware terminal such as Windows Terminal / MSYS2 / ConEmu).
+pub fn enable_ansi() -> bool {
+    platform::enable_ansi()
+}
+
+/// Detects the color capability level of `stream`, honoring standard
+/// environment conventions (`NO_COLOR`, `CLICOLOR_FORCE`, `FORCE_COLOR`,
+/// `CLICOLOR`, `COLORTERM`, `TERM`, `WT_SESSION`).
+pub fn color_level(stream: Stream) -> ColorLevel {
+    let forced = env_is_truthy("CLICOLOR_FORCE") || env_is_truthy("FORCE_COLOR");
+    if !forced {
+        // https://no-color.org/: when NO_COLOR is present and non-empty,
+        // disable color.
+        if let Ok(v) = std::env::var("NO_COLOR") {
+            if v.len() > 0 {
+                return ColorLevel::None;
+            }
+        }
+        if let Ok(v) = std::env::var("CLICOLOR") {
+            if v == "0" {
+                return ColorLevel::None;
+            }
+        }
+        if !is_terminal(stream) {
+            return ColorLevel::None;
+        }
+    }
+
+    if let Ok(term) = std::env::var("TERM") {
+        if term == "dumb" && !forced {
+            return ColorLevel::None;
+        }
+    }
+
+    // Ensure Windows consoles have VT processing turned on before emitting
+    // ANSI codes.
+    if !enable_ansi() && !forced {
+        return ColorLevel::None;
+    }
+
+    detect_level_from_env()
+}
+
+/// Returns `true` if `stream` supports ANSI color output.
+pub fn supports_color(stream: Stream) -> bool {
+    color_level(stream).has_color()
+}
+
+/// Evaluates whether ANSI colors should be emitted on `stream` given a user
+/// `ColorChoice`.
+pub fn should_color(stream: Stream, choice: ColorChoice) -> bool {
+    match choice {
+        ColorChoice::Never => false,
+        ColorChoice::Always => {
+            let _ = enable_ansi();
+            true
+        }
+        ColorChoice::Auto => supports_color(stream),
+    }
+}
+
+/// Returns the terminal dimensions `(columns, rows)` by probing stdout, then
+/// stderr, then stdin.
+pub fn size() -> Option<(u16, u16)> {
+    size_for(Stream::Stdout)
+        .or_else(|| size_for(Stream::Stderr))
+        .or_else(|| size_for(Stream::Stdin))
+}
+
+/// Returns the terminal dimensions `(columns, rows)` for a specific stream, or
+/// `None` if it is not attached to a terminal.
+pub fn size_for(stream: Stream) -> Option<(u16, u16)> {
+    platform::size_for(stream)
+}
+
+fn env_is_truthy(name: &str) -> bool {
+    match std::env::var(name) {
+        Ok(v) => v.len() > 0 && v != "0" && v != "false" && v != "FALSE",
+        Err(_) => false,
+    }
+}
+
+fn detect_level_from_env() -> ColorLevel {
+    if let Ok(ct) = std::env::var("COLORTERM") {
+        let lower = ct.to_ascii_lowercase();
+        if lower.contains("truecolor") || lower.contains("24bit") {
+            return ColorLevel::TrueColor;
+        }
+    }
+    if std::env::var("WT_SESSION").is_ok() {
+        return ColorLevel::TrueColor;
+    }
+    if let Ok(tp) = std::env::var("TERM_PROGRAM") {
+        let lower = tp.to_ascii_lowercase();
+        if lower == "iterm.app"
+            || lower == "wezterm"
+            || lower == "vscode"
+            || lower == "ghostty"
+            || lower == "hyper"
+        {
+            return ColorLevel::TrueColor;
+        }
+    }
+    if let Ok(term) = std::env::var("TERM") {
+        let lower = term.to_ascii_lowercase();
+        if lower.contains("direct") || lower.contains("truecolor") || lower.contains("kitty") {
+            return ColorLevel::TrueColor;
+        }
+        if lower.contains("256color") || lower.contains("256") {
+            return ColorLevel::Ansi256;
+        }
+    }
+    if platform::default_truecolor() {
+        return ColorLevel::TrueColor;
+    }
+    ColorLevel::Ansi16
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::Stream;
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
+    const STD_ERROR_HANDLE: u32 = 0xFFFF_FFF4; // -12
+    const INVALID_HANDLE_VALUE: usize = usize::MAX;
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    extern "C" {
+        fn GetStdHandle(n: u32) -> usize;
+        fn GetConsoleMode(h: usize, mode: *mut u8) -> i32;
+        fn SetConsoleMode(h: usize, mode: u32) -> i32;
+        fn GetConsoleScreenBufferInfo(h: usize, info: *mut u8) -> i32;
+    }
+
+    fn handle_for(stream: Stream) -> usize {
+        let id = match stream {
+            Stream::Stdin => STD_INPUT_HANDLE,
+            Stream::Stdout => STD_OUTPUT_HANDLE,
+            Stream::Stderr => STD_ERROR_HANDLE,
+        };
+        unsafe { GetStdHandle(id) }
+    }
+
+    fn enable_handle(h: usize) -> bool {
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut buf: [u8; 4] = [0; 4];
+        if unsafe { GetConsoleMode(h, buf.as_mut_ptr()) } == 0 {
+            return false;
+        }
+        let mode = u32::from_le_bytes(buf);
+        if (mode & ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 {
+            return true;
+        }
+        unsafe { SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
+    }
+
+    pub fn is_stdin_terminal() -> bool {
+        let h = handle_for(Stream::Stdin);
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return false;
+        }
+        let mut buf: [u8; 4] = [0; 4];
+        unsafe { GetConsoleMode(h, buf.as_mut_ptr()) != 0 }
+    }
+
+    pub fn enable_ansi() -> bool {
+        let out_ok = enable_handle(handle_for(Stream::Stdout));
+        let err_ok = enable_handle(handle_for(Stream::Stderr));
+        if out_ok || err_ok {
+            return true;
+        }
+        // MSYS2 / Git Bash / Windows Terminal / ConEmu may use pipes with VT
+        // support.
+        std::env::var("WT_SESSION").is_ok()
+            || std::env::var("ANSICON").is_ok()
+            || std::env::var("TERM").is_ok()
+    }
+
+    pub fn default_truecolor() -> bool {
+        // Modern Windows 10/11 ConHost and Windows Terminal support 24-bit SGR
+        // once VT processing is enabled.
+        true
+    }
+
+    pub fn size_for(stream: Stream) -> Option<(u16, u16)> {
+        let h = handle_for(stream);
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return None;
+        }
+        // CONSOLE_SCREEN_BUFFER_INFO is 22 bytes; srWindow is at offset 10..18
+        // (4 x i16: Left, Top, Right, Bottom).
+        let mut info: [u8; 24] = [0; 24];
+        if unsafe { GetConsoleScreenBufferInfo(h, info.as_mut_ptr()) } == 0 {
+            return None;
+        }
+        let left = i16::from_le_bytes([info[10], info[11]]);
+        let top = i16::from_le_bytes([info[12], info[13]]);
+        let right = i16::from_le_bytes([info[14], info[15]]);
+        let bottom = i16::from_le_bytes([info[16], info[17]]);
+        let cols = right - left + 1;
+        let rows = bottom - top + 1;
+        if cols > 0 && rows > 0 {
+            Some((cols as u16, rows as u16))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod platform {
+    use super::Stream;
+
+    #[cfg(target_os = "macos")]
+    const TIOCGWINSZ: usize = 0x4008_7468;
+
+    #[cfg(not(target_os = "macos"))]
+    const TIOCGWINSZ: usize = 0x5413;
+
+    extern "C" {
+        fn ioctl(fd: i32, request: usize, ...) -> i32;
+        fn isatty(fd: i32) -> i32;
+    }
+
+    pub fn is_stdin_terminal() -> bool {
+        unsafe { isatty(0) != 0 }
+    }
+
+    pub fn enable_ansi() -> bool {
+        true
+    }
+
+    pub fn default_truecolor() -> bool {
+        false
+    }
+
+    pub fn size_for(stream: Stream) -> Option<(u16, u16)> {
+        let fd = match stream {
+            Stream::Stdin => 0,
+            Stream::Stdout => 1,
+            Stream::Stderr => 2,
+        };
+        // struct winsize { u16 ws_row, ws_col, ws_xpixel, ws_ypixel }
+        let mut ws: [u8; 8] = [0; 8];
+        let r = unsafe { ioctl(fd, TIOCGWINSZ, ws.as_mut_ptr()) };
+        if r != 0 {
+            return None;
+        }
+        let rows = u16::from_ne_bytes([ws[0], ws[1]]);
+        let cols = u16::from_ne_bytes([ws[2], ws[3]]);
+        if cols > 0 && rows > 0 {
+            Some((cols, rows))
+        } else {
+            None
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
+mod platform {
+    use super::Stream;
+
+    pub fn is_stdin_terminal() -> bool {
+        false
+    }
+
+    pub fn enable_ansi() -> bool {
+        false
+    }
+
+    pub fn default_truecolor() -> bool {
+        false
+    }
+
+    pub fn size_for(_stream: Stream) -> Option<(u16, u16)> {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_color_choice() {
+        assert_eq!(ColorChoice::parse("auto").unwrap(), ColorChoice::Auto);
+        assert_eq!(ColorChoice::parse("ALWAYS").unwrap(), ColorChoice::Always);
+        assert_eq!(ColorChoice::parse("Never").unwrap(), ColorChoice::Never);
+        assert!(ColorChoice::parse("bogus").is_err());
+    }
+
+    #[test]
+    fn color_level_predicates() {
+        assert!(!ColorLevel::None.has_color());
+        assert!(ColorLevel::Ansi16.has_color());
+        assert!(!ColorLevel::Ansi16.has_256());
+        assert!(ColorLevel::Ansi256.has_256());
+        assert!(!ColorLevel::Ansi256.has_truecolor());
+        assert!(ColorLevel::TrueColor.has_truecolor());
+        assert!(ColorLevel::TrueColor > ColorLevel::Ansi256);
+    }
+
+    #[test]
+    fn should_color_respects_explicit_choices() {
+        assert!(!should_color(Stream::Stdout, ColorChoice::Never));
+        assert!(should_color(Stream::Stdout, ColorChoice::Always));
+    }
+}

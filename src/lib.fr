@@ -1,0 +1,34 @@
+//! Cross-platform terminal colors, styling, TTY detection, and ANSI control.
+//!
+//! # Quick Start
+//!
+//! ```ignore
+//! use term::{Color, Stream, Style, Stylize};
+//!
+//! let use_color = term::supports_color(Stream::Stderr);
+//! let err = Style::new().red().bold();
+//! eprintln!("{} something went wrong", err.paint_if(use_color, "error:"));
+//!
+//! // Or with the Stylize trait:
+//! println!("{}", "ok".green().bold().for_stream(Stream::Stdout));
+//! ```
+
+pub mod control;
+pub mod detect;
+pub mod style;
+
+pub use control::{
+    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, HIDE_CURSOR,
+    RESET, SHOW_CURSOR, hyperlink, move_down, move_left, move_right, move_to, move_to_column,
+    move_up, set_title,
+};
+pub use detect::{
+    ColorChoice, ColorLevel, Stream, color_level, enable_ansi, is_terminal, should_color, size,
+    size_for, supports_color,
+};
+pub use style::{Color, Style, Styled, Stylize, strip_ansi, visible_len};
+
+/// Wraps a displayable value for inline styling.
+pub fn style<T>(value: T) -> Styled<T> {
+    Styled::new(value)
+}

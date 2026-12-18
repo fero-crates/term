@@ -1,0 +1,95 @@
+//! ANSI cursor movement, screen clearing, alternate screen, title, and OSC 8
+//! hyperlinks.
+
+/// Resets all SGR attributes and colors.
+pub const RESET: &'static str = "\x1b[0m";
+
+/// Clears the entire screen and moves the cursor to the home position (1, 1).
+pub const CLEAR_SCREEN: &'static str = "\x1b[2J\x1b[H";
+
+/// Clears the entire current line.
+pub const CLEAR_LINE: &'static str = "\x1b[2K";
+
+/// Clears from the cursor to the end of the current line.
+pub const CLEAR_TO_EOL: &'static str = "\x1b[K";
+
+/// Hides the terminal cursor.
+pub const HIDE_CURSOR: &'static str = "\x1b[?25l";
+
+/// Shows the terminal cursor.
+pub const SHOW_CURSOR: &'static str = "\x1b[?25h";
+
+/// Switches to the alternate screen buffer.
+pub const ALT_SCREEN_ENTER: &'static str = "\x1b[?1049h";
+
+/// Returns to the primary screen buffer.
+pub const ALT_SCREEN_LEAVE: &'static str = "\x1b[?1049l";
+
+/// Moves the cursor to 1-based `(col, row)`.
+pub fn move_to(col: u16, row: u16) -> String {
+    format!("\x1b[{};{}H", row, col)
+}
+
+/// Moves the cursor up by `n` rows.
+pub fn move_up(n: u16) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!("\x1b[{}A", n)
+}
+
+/// Moves the cursor down by `n` rows.
+pub fn move_down(n: u16) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!("\x1b[{}B", n)
+}
+
+/// Moves the cursor right by `n` columns.
+pub fn move_right(n: u16) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!("\x1b[{}C", n)
+}
+
+/// Moves the cursor left by `n` columns.
+pub fn move_left(n: u16) -> String {
+    if n == 0 {
+        return String::new();
+    }
+    format!("\x1b[{}D", n)
+}
+
+/// Moves the cursor to 1-based column `col` on the current line.
+pub fn move_to_column(col: u16) -> String {
+    format!("\x1b[{}G", col)
+}
+
+/// Sets the terminal window title via OSC 0.
+pub fn set_title(title: &str) -> String {
+    format!("\x1b]0;{}\x07", title)
+}
+
+/// Formats a clickable terminal hyperlink using OSC 8.
+pub fn hyperlink(url: &str, text: &str) -> String {
+    format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", url, text)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cursor_sequences() {
+        assert_eq!(move_to(5, 3), "\x1b[3;5H");
+        assert_eq!(move_up(2), "\x1b[2A");
+        assert_eq!(move_up(0), "");
+        assert_eq!(move_down(4), "\x1b[4B");
+        assert_eq!(move_right(1), "\x1b[1C");
+        assert_eq!(move_left(3), "\x1b[3D");
+        assert_eq!(move_to_column(1), "\x1b[1G");
+        assert_eq!(set_title("fero"), "\x1b]0;fero\x07");
+    }
+}

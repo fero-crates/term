@@ -1,0 +1,716 @@
+//! ANSI colors, composable text styles, `Styled<T>`, and ANSI stripping.
+
+use std::fmt;
+
+use crate::detect::{ColorChoice, Stream, should_color};
+
+/// A foreground or background ANSI color.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub enum Color {
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    /// 8-bit indexed color (`0..=255`).
+    Ansi256(u8),
+    /// 24-bit RGB truecolor.
+    Rgb(u8, u8, u8),
+}
+
+impl Color {
+    fn write_sgr(self, bg: bool, out: &mut String) {
+        let base: u8 = if bg { 40 } else { 30 };
+        let bright_base: u8 = if bg { 100 } else { 90 };
+        match self {
+            Color::Black => push_u8(out, base),
+            Color::Red => push_u8(out, base + 1),
+            Color::Green => push_u8(out, base + 2),
+            Color::Yellow => push_u8(out, base + 3),
+            Color::Blue => push_u8(out, base + 4),
+            Color::Magenta => push_u8(out, base + 5),
+            Color::Cyan => push_u8(out, base + 6),
+            Color::White => push_u8(out, base + 7),
+            Color::BrightBlack => push_u8(out, bright_base),
+            Color::BrightRed => push_u8(out, bright_base + 1),
+            Color::BrightGreen => push_u8(out, bright_base + 2),
+            Color::BrightYellow => push_u8(out, bright_base + 3),
+            Color::BrightBlue => push_u8(out, bright_base + 4),
+            Color::BrightMagenta => push_u8(out, bright_base + 5),
+            Color::BrightCyan => push_u8(out, bright_base + 6),
+            Color::BrightWhite => push_u8(out, bright_base + 7),
+            Color::Ansi256(n) => {
+                out.push_str(if bg { "48;5;" } else { "38;5;" });
+                push_u8(out, n);
+            }
+            Color::Rgb(r, g, b) => {
+                out.push_str(if bg { "48;2;" } else { "38;2;" });
+                push_u8(out, r);
+                out.push(';');
+                push_u8(out, g);
+                out.push(';');
+                push_u8(out, b);
+            }
+        }
+    }
+}
+
+/// Composable ANSI text attributes and colors.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct Style {
+    pub fg: Option<Color>,
+    pub bg: Option<Color>,
+    pub bold: bool,
+    pub dim: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub blink: bool,
+    pub reverse: bool,
+    pub hidden: bool,
+    pub strikethrough: bool,
+}
+
+impl Default for Style {
+    fn default() -> Style {
+        Style::new()
+    }
+}
+
+impl Style {
+    /// Returns an empty style with no colors or attributes.
+    pub fn new() -> Style {
+        Style {
+            fg: None,
+            bg: None,
+            bold: false,
+            dim: false,
+            italic: false,
+            underline: false,
+            blink: false,
+            reverse: false,
+            hidden: false,
+            strikethrough: false,
+        }
+    }
+
+    /// Returns `true` if no color or text attribute is set.
+    pub fn is_plain(self) -> bool {
+        self.fg.is_none()
+            && self.bg.is_none()
+            && !self.bold
+            && !self.dim
+            && !self.italic
+            && !self.underline
+            && !self.blink
+            && !self.reverse
+            && !self.hidden
+            && !self.strikethrough
+    }
+
+    /// Sets the foreground color.
+    pub fn fg(mut self, color: Color) -> Style {
+        self.fg = Some(color);
+        self
+    }
+
+    /// Sets the background color.
+    pub fn bg(mut self, color: Color) -> Style {
+        self.bg = Some(color);
+        self
+    }
+
+    pub fn black(self) -> Style {
+        self.fg(Color::Black)
+    }
+    pub fn red(self) -> Style {
+        self.fg(Color::Red)
+    }
+    pub fn green(self) -> Style {
+        self.fg(Color::Green)
+    }
+    pub fn yellow(self) -> Style {
+        self.fg(Color::Yellow)
+    }
+    pub fn blue(self) -> Style {
+        self.fg(Color::Blue)
+    }
+    pub fn magenta(self) -> Style {
+        self.fg(Color::Magenta)
+    }
+    pub fn cyan(self) -> Style {
+        self.fg(Color::Cyan)
+    }
+    pub fn white(self) -> Style {
+        self.fg(Color::White)
+    }
+    pub fn bright_black(self) -> Style {
+        self.fg(Color::BrightBlack)
+    }
+    pub fn bright_red(self) -> Style {
+        self.fg(Color::BrightRed)
+    }
+    pub fn bright_green(self) -> Style {
+        self.fg(Color::BrightGreen)
+    }
+    pub fn bright_yellow(self) -> Style {
+        self.fg(Color::BrightYellow)
+    }
+    pub fn bright_blue(self) -> Style {
+        self.fg(Color::BrightBlue)
+    }
+    pub fn bright_magenta(self) -> Style {
+        self.fg(Color::BrightMagenta)
+    }
+    pub fn bright_cyan(self) -> Style {
+        self.fg(Color::BrightCyan)
+    }
+    pub fn bright_white(self) -> Style {
+        self.fg(Color::BrightWhite)
+    }
+    pub fn ansi256(self, n: u8) -> Style {
+        self.fg(Color::Ansi256(n))
+    }
+    pub fn rgb(self, r: u8, g: u8, b: u8) -> Style {
+        self.fg(Color::Rgb(r, g, b))
+    }
+
+    pub fn on_black(self) -> Style {
+        self.bg(Color::Black)
+    }
+    pub fn on_red(self) -> Style {
+        self.bg(Color::Red)
+    }
+    pub fn on_green(self) -> Style {
+        self.bg(Color::Green)
+    }
+    pub fn on_yellow(self) -> Style {
+        self.bg(Color::Yellow)
+    }
+    pub fn on_blue(self) -> Style {
+        self.bg(Color::Blue)
+    }
+    pub fn on_magenta(self) -> Style {
+        self.bg(Color::Magenta)
+    }
+    pub fn on_cyan(self) -> Style {
+        self.bg(Color::Cyan)
+    }
+    pub fn on_white(self) -> Style {
+        self.bg(Color::White)
+    }
+    pub fn on_ansi256(self, n: u8) -> Style {
+        self.bg(Color::Ansi256(n))
+    }
+    pub fn on_rgb(self, r: u8, g: u8, b: u8) -> Style {
+        self.bg(Color::Rgb(r, g, b))
+    }
+
+    pub fn bold(mut self) -> Style {
+        self.bold = true;
+        self
+    }
+    pub fn dim(mut self) -> Style {
+        self.dim = true;
+        self
+    }
+    pub fn italic(mut self) -> Style {
+        self.italic = true;
+        self
+    }
+    pub fn underline(mut self) -> Style {
+        self.underline = true;
+        self
+    }
+    pub fn blink(mut self) -> Style {
+        self.blink = true;
+        self
+    }
+    pub fn reverse(mut self) -> Style {
+        self.reverse = true;
+        self
+    }
+    pub fn hidden(mut self) -> Style {
+        self.hidden = true;
+        self
+    }
+    pub fn strikethrough(mut self) -> Style {
+        self.strikethrough = true;
+        self
+    }
+
+    /// Formats the opening ANSI SGR escape sequence (or `""` if plain).
+    pub fn prefix(self) -> String {
+        if self.is_plain() {
+            return String::new();
+        }
+        let mut out = String::from("\x1b[");
+        let mut need_sep = false;
+        if self.bold {
+            push_code(&mut out, &mut need_sep, "1");
+        }
+        if self.dim {
+            push_code(&mut out, &mut need_sep, "2");
+        }
+        if self.italic {
+            push_code(&mut out, &mut need_sep, "3");
+        }
+        if self.underline {
+            push_code(&mut out, &mut need_sep, "4");
+        }
+        if self.blink {
+            push_code(&mut out, &mut need_sep, "5");
+        }
+        if self.reverse {
+            push_code(&mut out, &mut need_sep, "7");
+        }
+        if self.hidden {
+            push_code(&mut out, &mut need_sep, "8");
+        }
+        if self.strikethrough {
+            push_code(&mut out, &mut need_sep, "9");
+        }
+        if let Some(c) = self.fg {
+            if need_sep {
+                out.push(';');
+            }
+            c.write_sgr(false, &mut out);
+            need_sep = true;
+        }
+        if let Some(c) = self.bg {
+            if need_sep {
+                out.push(';');
+            }
+            c.write_sgr(true, &mut out);
+        }
+        out.push('m');
+        out
+    }
+
+    /// Returns the closing ANSI reset sequence (`"\x1b[0m"`), or `""` if plain.
+    pub fn suffix(self) -> &'static str {
+        if self.is_plain() {
+            ""
+        } else {
+            "\x1b[0m"
+        }
+    }
+
+    /// Paints `text` with this style unconditionally.
+    pub fn paint(self, text: &str) -> String {
+        if self.is_plain() {
+            return text.to_string();
+        }
+        let mut out = self.prefix();
+        out.push_str(text);
+        out.push_str("\x1b[0m");
+        out
+    }
+
+    /// Paints `text` only when `enabled` is `true`; otherwise returns `text`
+    /// unchanged.
+    pub fn paint_if(self, enabled: bool, text: &str) -> String {
+        if enabled {
+            self.paint(text)
+        } else {
+            text.to_string()
+        }
+    }
+
+    /// Wraps any `Display` value with this style.
+    pub fn apply<T>(self, value: T) -> Styled<T> {
+        Styled {
+            value,
+            style: self,
+            enabled: true,
+        }
+    }
+}
+
+/// A value paired with a [`Style`] and an `enabled` toggle, formatting with
+/// ANSI escapes via `std::fmt::Display`.
+pub struct Styled<T> {
+    pub value: T,
+    pub style: Style,
+    pub enabled: bool,
+}
+
+impl<T> Styled<T> {
+    pub fn new(value: T) -> Styled<T> {
+        Styled {
+            value,
+            style: Style::new(),
+            enabled: true,
+        }
+    }
+
+    /// Controls whether ANSI codes are emitted when formatted.
+    pub fn when(mut self, enabled: bool) -> Styled<T> {
+        self.enabled = enabled;
+        self
+    }
+
+    /// Enables ANSI codes only if `stream` supports color.
+    pub fn for_stream(self, stream: Stream) -> Styled<T> {
+        self.when(should_color(stream, ColorChoice::Auto))
+    }
+
+    /// Enables ANSI codes according to `choice` on `stream`.
+    pub fn with_choice(self, stream: Stream, choice: ColorChoice) -> Styled<T> {
+        self.when(should_color(stream, choice))
+    }
+
+    pub fn fg(mut self, color: Color) -> Styled<T> {
+        self.style = self.style.fg(color);
+        self
+    }
+    pub fn bg(mut self, color: Color) -> Styled<T> {
+        self.style = self.style.bg(color);
+        self
+    }
+    pub fn black(mut self) -> Styled<T> {
+        self.style = self.style.black();
+        self
+    }
+    pub fn red(mut self) -> Styled<T> {
+        self.style = self.style.red();
+        self
+    }
+    pub fn green(mut self) -> Styled<T> {
+        self.style = self.style.green();
+        self
+    }
+    pub fn yellow(mut self) -> Styled<T> {
+        self.style = self.style.yellow();
+        self
+    }
+    pub fn blue(mut self) -> Styled<T> {
+        self.style = self.style.blue();
+        self
+    }
+    pub fn magenta(mut self) -> Styled<T> {
+        self.style = self.style.magenta();
+        self
+    }
+    pub fn cyan(mut self) -> Styled<T> {
+        self.style = self.style.cyan();
+        self
+    }
+    pub fn white(mut self) -> Styled<T> {
+        self.style = self.style.white();
+        self
+    }
+    pub fn bright_black(mut self) -> Styled<T> {
+        self.style = self.style.bright_black();
+        self
+    }
+    pub fn bright_red(mut self) -> Styled<T> {
+        self.style = self.style.bright_red();
+        self
+    }
+    pub fn bright_green(mut self) -> Styled<T> {
+        self.style = self.style.bright_green();
+        self
+    }
+    pub fn bright_yellow(mut self) -> Styled<T> {
+        self.style = self.style.bright_yellow();
+        self
+    }
+    pub fn bright_blue(mut self) -> Styled<T> {
+        self.style = self.style.bright_blue();
+        self
+    }
+    pub fn bright_magenta(mut self) -> Styled<T> {
+        self.style = self.style.bright_magenta();
+        self
+    }
+    pub fn bright_cyan(mut self) -> Styled<T> {
+        self.style = self.style.bright_cyan();
+        self
+    }
+    pub fn bright_white(mut self) -> Styled<T> {
+        self.style = self.style.bright_white();
+        self
+    }
+    pub fn ansi256(mut self, n: u8) -> Styled<T> {
+        self.style = self.style.ansi256(n);
+        self
+    }
+    pub fn rgb(mut self, r: u8, g: u8, b: u8) -> Styled<T> {
+        self.style = self.style.rgb(r, g, b);
+        self
+    }
+    pub fn on_black(mut self) -> Styled<T> {
+        self.style = self.style.on_black();
+        self
+    }
+    pub fn on_red(mut self) -> Styled<T> {
+        self.style = self.style.on_red();
+        self
+    }
+    pub fn on_green(mut self) -> Styled<T> {
+        self.style = self.style.on_green();
+        self
+    }
+    pub fn on_yellow(mut self) -> Styled<T> {
+        self.style = self.style.on_yellow();
+        self
+    }
+    pub fn on_blue(mut self) -> Styled<T> {
+        self.style = self.style.on_blue();
+        self
+    }
+    pub fn on_magenta(mut self) -> Styled<T> {
+        self.style = self.style.on_magenta();
+        self
+    }
+    pub fn on_cyan(mut self) -> Styled<T> {
+        self.style = self.style.on_cyan();
+        self
+    }
+    pub fn on_white(mut self) -> Styled<T> {
+        self.style = self.style.on_white();
+        self
+    }
+    pub fn bold(mut self) -> Styled<T> {
+        self.style = self.style.bold();
+        self
+    }
+    pub fn dim(mut self) -> Styled<T> {
+        self.style = self.style.dim();
+        self
+    }
+    pub fn italic(mut self) -> Styled<T> {
+        self.style = self.style.italic();
+        self
+    }
+    pub fn underline(mut self) -> Styled<T> {
+        self.style = self.style.underline();
+        self
+    }
+    pub fn reverse(mut self) -> Styled<T> {
+        self.style = self.style.reverse();
+        self
+    }
+    pub fn strikethrough(mut self) -> Styled<T> {
+        self.style = self.style.strikethrough();
+        self
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Styled<T> {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        if !self.enabled || self.style.is_plain() {
+            return self.value.fmt(f);
+        }
+        let p = self.style.prefix();
+        f.write_str(p.as_str())?;
+        self.value.fmt(f)?;
+        f.write_str("\x1b[0m")
+    }
+}
+
+/// Extension methods for styling strings directly.
+pub trait Stylize: Sized {
+    fn styled(self) -> Styled<Self> {
+        Styled::new(self)
+    }
+    fn fg(self, color: Color) -> Styled<Self> {
+        Styled::new(self).fg(color)
+    }
+    fn bg(self, color: Color) -> Styled<Self> {
+        Styled::new(self).bg(color)
+    }
+    fn black(self) -> Styled<Self> {
+        Styled::new(self).black()
+    }
+    fn red(self) -> Styled<Self> {
+        Styled::new(self).red()
+    }
+    fn green(self) -> Styled<Self> {
+        Styled::new(self).green()
+    }
+    fn yellow(self) -> Styled<Self> {
+        Styled::new(self).yellow()
+    }
+    fn blue(self) -> Styled<Self> {
+        Styled::new(self).blue()
+    }
+    fn magenta(self) -> Styled<Self> {
+        Styled::new(self).magenta()
+    }
+    fn cyan(self) -> Styled<Self> {
+        Styled::new(self).cyan()
+    }
+    fn white(self) -> Styled<Self> {
+        Styled::new(self).white()
+    }
+    fn bright_black(self) -> Styled<Self> {
+        Styled::new(self).bright_black()
+    }
+    fn bright_red(self) -> Styled<Self> {
+        Styled::new(self).bright_red()
+    }
+    fn bright_green(self) -> Styled<Self> {
+        Styled::new(self).bright_green()
+    }
+    fn bright_yellow(self) -> Styled<Self> {
+        Styled::new(self).bright_yellow()
+    }
+    fn bright_blue(self) -> Styled<Self> {
+        Styled::new(self).bright_blue()
+    }
+    fn bright_magenta(self) -> Styled<Self> {
+        Styled::new(self).bright_magenta()
+    }
+    fn bright_cyan(self) -> Styled<Self> {
+        Styled::new(self).bright_cyan()
+    }
+    fn bright_white(self) -> Styled<Self> {
+        Styled::new(self).bright_white()
+    }
+    fn bold(self) -> Styled<Self> {
+        Styled::new(self).bold()
+    }
+    fn dim(self) -> Styled<Self> {
+        Styled::new(self).dim()
+    }
+    fn italic(self) -> Styled<Self> {
+        Styled::new(self).italic()
+    }
+    fn underline(self) -> Styled<Self> {
+        Styled::new(self).underline()
+    }
+    fn reverse(self) -> Styled<Self> {
+        Styled::new(self).reverse()
+    }
+    fn strikethrough(self) -> Styled<Self> {
+        Styled::new(self).strikethrough()
+    }
+}
+
+impl Stylize for &str {}
+impl Stylize for String {}
+
+/// Removes ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences from
+/// `s`.
+pub fn strip_ansi(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i: usize = 0;
+    while i < bytes.len() {
+        if bytes[i] == 0x1B && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'[' {
+                // CSI sequence: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                i += 2;
+                while i < bytes.len() && (bytes[i] < 0x40 || bytes[i] > 0x7E) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+                continue;
+            }
+            if next == b']' {
+                // OSC sequence: terminated by BEL (0x07) or ST (ESC \)
+                i += 2;
+                while i < bytes.len() {
+                    if bytes[i] == 0x07 {
+                        i += 1;
+                        break;
+                    }
+                    if bytes[i] == 0x1B && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                        i += 2;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+}
+
+/// Returns the number of Unicode scalar values in `s` after stripping ANSI
+/// escape sequences.
+pub fn visible_len(s: &str) -> usize {
+    strip_ansi(s).chars().count()
+}
+
+fn push_code(out: &mut String, need_sep: &mut bool, code: &str) {
+    if *need_sep {
+        out.push(';');
+    }
+    out.push_str(code);
+    *need_sep = true;
+}
+
+fn push_u8(out: &mut String, v: u8) {
+    if v >= 100 {
+        out.push((b'0' + (v / 100)) as char);
+        out.push((b'0' + ((v / 10) % 10)) as char);
+        out.push((b'0' + (v % 10)) as char);
+    } else if v >= 10 {
+        out.push((b'0' + (v / 10)) as char);
+        out.push((b'0' + (v % 10)) as char);
+    } else {
+        out.push((b'0' + v) as char);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plain_style_emits_no_escapes() {
+        let s = Style::new();
+        assert!(s.is_plain());
+        assert_eq!(s.prefix(), "");
+        assert_eq!(s.suffix(), "");
+        assert_eq!(s.paint("hello"), "hello");
+    }
+
+    #[test]
+    fn basic_and_combined_styles() {
+        let err = Style::new().red().bold();
+        assert_eq!(err.paint("error"), "\x1b[1;31merror\x1b[0m");
+        assert_eq!(err.paint_if(false, "error"), "error");
+        let fancy = Style::new().rgb(10, 200, 55).on_ansi256(236).underline();
+        assert_eq!(
+            fancy.prefix(),
+            "\x1b[4;38;2;10;200;55;48;5;236m"
+        );
+    }
+
+    #[test]
+    fn stylize_trait_and_when() {
+        assert_eq!(format!("{}", "ok".green().bold()), "\x1b[1;32mok\x1b[0m");
+        assert_eq!(format!("{}", "ok".green().bold().when(false)), "ok");
+    }
+
+    #[test]
+    fn strip_ansi_csi_and_osc() {
+        let colored = format!("{} world", "hello".cyan().bold());
+        assert_eq!(strip_ansi(colored.as_str()), "hello world");
+        assert_eq!(visible_len(colored.as_str()), 11);
+
+        let link = crate::control::hyperlink("https://fero-lang.github.io/registry/", "Registry");
+        assert_eq!(strip_ansi(link.as_str()), "Registry");
+        assert_eq!(visible_len(link.as_str()), 8);
+    }
+}

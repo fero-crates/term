@@ -1,0 +1,9 @@
+[package]
+name = "term"
+version = "0.1.0"
+description = "Cross-platform terminal colors, styling, TTY detection, and ANSI control"
+license = "MIT"
+repository = "https://github.com/fero-crates/term"
+authors = ["Fero Contributors"]
+categories = ["command-line-utilities", "os"]
+keywords = ["terminal", "ansi", "color", "tty", "cli"]
