@@ -1,5 +1,6 @@
-//! ANSI cursor movement, screen clearing, alternate screen, title, and OSC 8
-//! hyperlinks.
+//! ANSI cursor movement, screen clearing, alternate screen, cursor shapes,
+//! mouse tracking, bracketed paste, focus events, synchronized output, Kitty
+//! keyboard protocol, window title, and OSC 8 hyperlinks.
 
 /// Resets all SGR attributes and colors.
 pub const RESET: &'static str = "\x1b[0m";
@@ -24,6 +25,51 @@ pub const ALT_SCREEN_ENTER: &'static str = "\x1b[?1049h";
 
 /// Returns to the primary screen buffer.
 pub const ALT_SCREEN_LEAVE: &'static str = "\x1b[?1049l";
+
+/// Enables X10/button-event/any-event mouse tracking with SGR extended
+/// coordinates (`1000`, `1002`, `1003`, `1006`).
+pub const MOUSE_ENABLE: &'static str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
+
+/// Disables mouse tracking enabled by [`MOUSE_ENABLE`].
+pub const MOUSE_DISABLE: &'static str = "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l";
+
+/// Enables bracketed paste mode (`DECSET 2004`).
+pub const BRACKETED_PASTE_ENABLE: &'static str = "\x1b[?2004h";
+
+/// Disables bracketed paste mode (`DECRST 2004`).
+pub const BRACKETED_PASTE_DISABLE: &'static str = "\x1b[?2004l";
+
+/// Enables terminal focus in/out reporting (`DECSET 1004`).
+pub const FOCUS_ENABLE: &'static str = "\x1b[?1004h";
+
+/// Disables terminal focus in/out reporting (`DECRST 1004`).
+pub const FOCUS_DISABLE: &'static str = "\x1b[?1004l";
+
+/// Begins a synchronized output frame (`DECSET 2026`), asking supporting
+/// terminals to buffer output until [`SYNC_UPDATE_END`].
+pub const SYNC_UPDATE_BEGIN: &'static str = "\x1b[?2026h";
+
+/// Ends a synchronized output frame (`DECRST 2026`) and flushes the frame.
+pub const SYNC_UPDATE_END: &'static str = "\x1b[?2026l";
+
+/// Pushes disambiguate-escape-codes mode (`1`) onto the Kitty keyboard protocol
+/// stack.
+pub const KITTY_KB_ENABLE: &'static str = "\x1b[>1u";
+
+/// Pops the top entry from the Kitty keyboard protocol stack.
+pub const KITTY_KB_DISABLE: &'static str = "\x1b[<u";
+
+/// Restores the terminal's default cursor shape (`DECSCUSR 0`).
+pub const CURSOR_DEFAULT: &'static str = "\x1b[0 q";
+
+/// Sets the cursor shape to a steady block (`DECSCUSR 2`).
+pub const CURSOR_BLOCK: &'static str = "\x1b[2 q";
+
+/// Sets the cursor shape to a steady underline (`DECSCUSR 4`).
+pub const CURSOR_UNDERLINE: &'static str = "\x1b[4 q";
+
+/// Sets the cursor shape to a steady vertical bar (`DECSCUSR 6`).
+pub const CURSOR_BAR: &'static str = "\x1b[6 q";
 
 /// Moves the cursor to 1-based `(col, row)`.
 pub fn move_to(col: u16, row: u16) -> String {
@@ -91,5 +137,29 @@ mod tests {
         assert_eq!(move_left(3), "\x1b[3D");
         assert_eq!(move_to_column(1), "\x1b[1G");
         assert_eq!(set_title("fero"), "\x1b]0;fero\x07");
+    }
+
+    #[test]
+    fn extended_control_constants() {
+        assert_eq!(
+            MOUSE_ENABLE,
+            "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+        );
+        assert_eq!(
+            MOUSE_DISABLE,
+            "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+        );
+        assert_eq!(BRACKETED_PASTE_ENABLE, "\x1b[?2004h");
+        assert_eq!(BRACKETED_PASTE_DISABLE, "\x1b[?2004l");
+        assert_eq!(FOCUS_ENABLE, "\x1b[?1004h");
+        assert_eq!(FOCUS_DISABLE, "\x1b[?1004l");
+        assert_eq!(SYNC_UPDATE_BEGIN, "\x1b[?2026h");
+        assert_eq!(SYNC_UPDATE_END, "\x1b[?2026l");
+        assert_eq!(KITTY_KB_ENABLE, "\x1b[>1u");
+        assert_eq!(KITTY_KB_DISABLE, "\x1b[<u");
+        assert_eq!(CURSOR_DEFAULT, "\x1b[0 q");
+        assert_eq!(CURSOR_BLOCK, "\x1b[2 q");
+        assert_eq!(CURSOR_UNDERLINE, "\x1b[4 q");
+        assert_eq!(CURSOR_BAR, "\x1b[6 q");
     }
 }

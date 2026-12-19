@@ -1,4 +1,5 @@
-//! Cross-platform terminal colors, styling, TTY detection, and ANSI control.
+//! Cross-platform terminal colors, styling, TTY detection, ANSI control, raw
+//! mode, and keyboard/mouse/paste/focus/resize input events.
 //!
 //! # Quick Start
 //!
@@ -12,20 +13,47 @@
 //! // Or with the Stylize trait:
 //! println!("{}", "ok".green().bold().for_stream(Stream::Stdout));
 //! ```
+//!
+//! # Raw Mode and Input Events
+//!
+//! ```ignore
+//! use std::time::Duration;
+//! use term::{event, raw, Event, KeyCode};
+//!
+//! fn run() -> std::io::Result<()> {
+//!     let _raw = raw::enter_raw_mode()?;
+//!     if event::poll(Duration::from_millis(250))? {
+//!         if let Event::Key(key) = event::read()? {
+//!             if key.code == KeyCode::Esc {
+//!                 return Ok(());
+//!             }
+//!         }
+//!     }
+//!     Ok(())
+//! }
+//! ```
 
 pub mod control;
 pub mod detect;
+pub mod event;
+pub mod raw;
 pub mod style;
 
 pub use control::{
-    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, HIDE_CURSOR,
-    RESET, SHOW_CURSOR, hyperlink, move_down, move_left, move_right, move_to, move_to_column,
-    move_up, set_title,
+    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
+    CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, CURSOR_BAR, CURSOR_BLOCK, CURSOR_DEFAULT,
+    CURSOR_UNDERLINE, FOCUS_DISABLE, FOCUS_ENABLE, HIDE_CURSOR, KITTY_KB_DISABLE, KITTY_KB_ENABLE,
+    MOUSE_DISABLE, MOUSE_ENABLE, RESET, SHOW_CURSOR, SYNC_UPDATE_BEGIN, SYNC_UPDATE_END, hyperlink,
+    move_down, move_left, move_right, move_to, move_to_column, move_up, set_title,
 };
 pub use detect::{
     ColorChoice, ColorLevel, Stream, color_level, enable_ansi, is_terminal, should_color, size,
     size_for, supports_color,
 };
+pub use event::{
+    Event, EventParser, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+pub use raw::{RawModeGuard, disable_raw_mode, enable_raw_mode, enter_raw_mode, is_raw_mode_enabled};
 pub use style::{Color, Style, Styled, Stylize, strip_ansi, visible_len};
 
 /// Wraps a displayable value for inline styling.

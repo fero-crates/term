@@ -1,0 +1,2096 @@
+//! Cross-platform terminal input events and a pure-Fero ANSI/VT/Kitty/SGR
+//! escape-sequence parser.
+//!
+//! Use [`poll`] and [`read`] to receive keyboard, mouse, paste, resize, and
+//! focus events on Windows, Linux, and macOS, or use [`EventParser`] directly
+//! to decode raw terminal byte streams in any environment.
+
+use std::{
+    collections::VecDeque,
+    io,
+    ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign},
+    time::Duration,
+};
+
+/// Keyboard and mouse modifier flags.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, Default)]
+pub struct Modifiers(u8);
+
+impl Modifiers {
+    /// No modifier keys pressed.
+    pub const NONE: Modifiers = Modifiers(0);
+    /// The Shift key.
+    pub const SHIFT: Modifiers = Modifiers(1 << 0);
+    /// The Alt / Option key.
+    pub const ALT: Modifiers = Modifiers(1 << 1);
+    /// The Control key.
+    pub const CONTROL: Modifiers = Modifiers(1 << 2);
+    /// The Super / Command / Windows key.
+    pub const SUPER: Modifiers = Modifiers(1 << 3);
+
+    /// Returns the underlying bitmask.
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if no modifier flags are set.
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns `true` if all flags in `other` are set in `self`.
+    pub const fn contains(self, other: Modifiers) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if any flag in `other` is set in `self`.
+    pub const fn intersects(self, other: Modifiers) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the union of `self` and `other`.
+    pub const fn union(self, other: Modifiers) -> Modifiers {
+        Modifiers(self.0 | other.0)
+    }
+
+    /// Returns the intersection of `self` and `other`.
+    pub const fn intersection(self, other: Modifiers) -> Modifiers {
+        Modifiers(self.0 & other.0)
+    }
+
+    /// Returns the flags in `self` that are not in `other`.
+    pub const fn difference(self, other: Modifiers) -> Modifiers {
+        Modifiers(self.0 & !other.0)
+    }
+}
+
+impl BitOr for Modifiers {
+    type Output = Modifiers;
+
+    fn bitor(self, rhs: Modifiers) -> Modifiers {
+        Modifiers(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Modifiers {
+    fn bitor_assign(&mut self, rhs: Modifiers) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for Modifiers {
+    type Output = Modifiers;
+
+    fn bitand(self, rhs: Modifiers) -> Modifiers {
+        Modifiers(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for Modifiers {
+    fn bitand_assign(&mut self, rhs: Modifiers) {
+        self.0 &= rhs.0;
+    }
+}
+
+/// A logical keyboard key.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum KeyCode {
+    Backspace,
+    Enter,
+    Left,
+    Right,
+    Up,
+    Down,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Tab,
+    BackTab,
+    Delete,
+    Insert,
+    /// Function key (`1..=24`).
+    F(u8),
+    /// A Unicode character.
+    Char(char),
+    Esc,
+    Null,
+}
+
+/// A keyboard input event.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct KeyEvent {
+    pub code: KeyCode,
+    pub modifiers: Modifiers,
+}
+
+impl KeyEvent {
+    /// Creates a new [`KeyEvent`].
+    pub const fn new(code: KeyCode, modifiers: Modifiers) -> KeyEvent {
+        KeyEvent { code, modifiers }
+    }
+}
+
+/// A mouse button.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+/// The kind of a [`MouseEvent`].
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub enum MouseEventKind {
+    Down(MouseButton),
+    Up(MouseButton),
+    Drag(MouseButton),
+    Moved,
+    ScrollUp,
+    ScrollDown,
+    ScrollLeft,
+    ScrollRight,
+}
+
+/// A mouse input event with 0-based terminal coordinates `(col, row)`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+pub struct MouseEvent {
+    pub kind: MouseEventKind,
+    /// 0-based column coordinate.
+    pub col: u16,
+    /// 0-based row coordinate.
+    pub row: u16,
+    pub modifiers: Modifiers,
+}
+
+/// A terminal input event.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Event {
+    Key(KeyEvent),
+    Mouse(MouseEvent),
+    Paste(String),
+    /// Terminal resized to `(columns, rows)`.
+    Resize(u16, u16),
+    FocusGained,
+    FocusLost,
+}
+
+/// Checks whether an input event is available within `timeout`.
+///
+/// Returns `Ok(true)` if [`read`] can return an event immediately, or
+/// `Ok(false)` if `timeout` elapsed without an event.
+pub fn poll(timeout: Duration) -> io::Result<bool> {
+    platform::poll(timeout)
+}
+
+/// Blocks until the next terminal [`Event`] is available and returns it.
+pub fn read() -> io::Result<Event> {
+    platform::read()
+}
+
+// ---------------------------------------------------------------------------
+// Pure-Fero stateful ANSI / VT / Kitty / SGR event parser
+// ---------------------------------------------------------------------------
+
+const MAX_CSI_LEN: usize = 64;
+const PASTE_END_MARKER: &'static [u8] = b"\x1b[201~";
+
+#[derive(Copy, Clone, PartialEq, Eq)]
+enum ParserState {
+    Ground,
+    Utf8,
+    Escape,
+    Csi,
+    Ss3,
+    Paste,
+}
+
+/// Stateful byte-stream parser for terminal input escape sequences.
+///
+/// Supports UTF-8 characters, `Ctrl` / `Alt` combinations, bare `Esc` (via
+/// [`EventParser::flush_escape`]), SS3 sequences, xterm CSI sequences with
+/// modifier parameters, the Kitty keyboard protocol (`CSI u`), SGR extended
+/// mouse reporting (`\x1b[<...M/m`), focus in/out (`\x1b[I` / `\x1b[O`), and
+/// bracketed paste (`\x1b[200~...\x1b[201~`).
+pub struct EventParser {
+    state: ParserState,
+    events: VecDeque<Event>,
+    csi_buf: Vec<u8>,
+    paste_buf: Vec<u8>,
+    utf8_buf: [u8; 4],
+    utf8_len: usize,
+    utf8_expected: usize,
+    utf8_alt: bool,
+}
+
+impl Default for EventParser {
+    fn default() -> EventParser {
+        EventParser::new()
+    }
+}
+
+impl EventParser {
+    /// Creates a new [`EventParser`] in its initial ground state.
+    pub fn new() -> EventParser {
+        EventParser {
+            state: ParserState::Ground,
+            events: VecDeque::new(),
+            csi_buf: Vec::new(),
+            paste_buf: Vec::new(),
+            utf8_buf: [0; 4],
+            utf8_len: 0,
+            utf8_expected: 0,
+            utf8_alt: false,
+        }
+    }
+
+    /// Feeds a slice of raw bytes into the parser.
+    ///
+    /// Parsed events are queued internally and can be retrieved with
+    /// [`EventParser::next_event`].
+    pub fn feed(&mut self, bytes: &[u8]) {
+        for &b in bytes.iter() {
+            self.feed_byte(b);
+        }
+    }
+
+    /// Feeds a single raw byte into the parser.
+    pub fn feed_byte(&mut self, b: u8) {
+        match self.state {
+            ParserState::Ground => self.feed_ground(b, false),
+            ParserState::Utf8 => self.feed_utf8(b),
+            ParserState::Escape => self.feed_escape(b),
+            ParserState::Csi => self.feed_csi(b),
+            ParserState::Ss3 => self.feed_ss3(b),
+            ParserState::Paste => self.feed_paste(b),
+        }
+    }
+
+    /// Pops and returns the next parsed [`Event`], if any.
+    pub fn next_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+
+    /// Returns `true` if at least one parsed event is ready to be popped.
+    pub fn has_pending_event(&self) -> bool {
+        !self.events.is_empty()
+    }
+
+    /// Returns `true` if the parser received a lone `\x1b` byte and is waiting
+    /// to see whether more bytes follow (for an escape sequence or `Alt+key`).
+    pub fn has_pending_escape(&self) -> bool {
+        self.state == ParserState::Escape
+    }
+
+    /// Flushes a pending lone `\x1b` byte as a bare [`KeyCode::Esc`] event.
+    ///
+    /// Returns `Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))`
+    /// if the parser was waiting on an escape byte, or `None` otherwise.
+    pub fn flush_escape(&mut self) -> Option<Event> {
+        if self.state == ParserState::Escape {
+            self.state = ParserState::Ground;
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "js")))]
+    pub(crate) fn push_event(&mut self, ev: Event) {
+        self.events.push_back(ev);
+    }
+
+    fn feed_ground(&mut self, b: u8, alt: bool) {
+        if b == 0x1B && !alt {
+            self.state = ParserState::Escape;
+            return;
+        }
+        let base_mod = if alt { Modifiers::ALT } else { Modifiers::NONE };
+        if b < 0x80 {
+            if let Some(ev) = decode_ascii_byte(b, base_mod) {
+                self.events.push_back(Event::Key(ev));
+            }
+            return;
+        }
+
+        let expected = utf8_sequence_len(b);
+        if expected > 1 {
+            self.utf8_buf[0] = b;
+            self.utf8_len = 1;
+            self.utf8_expected = expected;
+            self.utf8_alt = alt;
+            self.state = ParserState::Utf8;
+        }
+    }
+
+    fn feed_utf8(&mut self, b: u8) {
+        if (b & 0xC0) != 0x80 {
+            // Invalid continuation: abandon the partial UTF-8 sequence and
+            // re-process this byte from ground state.
+            self.state = ParserState::Ground;
+            self.utf8_len = 0;
+            self.utf8_expected = 0;
+            self.utf8_alt = false;
+            self.feed_ground(b, false);
+            return;
+        }
+
+        self.utf8_buf[self.utf8_len] = b;
+        self.utf8_len += 1;
+        if self.utf8_len == self.utf8_expected {
+            let len = self.utf8_len;
+            let alt = self.utf8_alt;
+            self.state = ParserState::Ground;
+            self.utf8_len = 0;
+            self.utf8_expected = 0;
+            self.utf8_alt = false;
+
+            if let Ok(s) = std::str::from_utf8(&self.utf8_buf[..len]) {
+                if let Some(c) = s.chars().next() {
+                    let mods = if alt { Modifiers::ALT } else { Modifiers::NONE };
+                    self.events
+                        .push_back(Event::Key(KeyEvent::new(KeyCode::Char(c), mods)));
+                }
+            }
+        }
+    }
+
+    fn feed_escape(&mut self, b: u8) {
+        match b {
+            b'[' => {
+                self.csi_buf.clear();
+                self.state = ParserState::Csi;
+            }
+            b'O' => {
+                self.state = ParserState::Ss3;
+            }
+            0x1B => {
+                // First ESC is a bare Esc; keep the second ESC pending.
+                self.events
+                    .push_back(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)));
+                self.state = ParserState::Escape;
+            }
+            _ => {
+                self.state = ParserState::Ground;
+                self.feed_ground(b, true);
+            }
+        }
+    }
+
+    fn feed_ss3(&mut self, b: u8) {
+        self.state = ParserState::Ground;
+        let code = match b {
+            b'A' => Some(KeyCode::Up),
+            b'B' => Some(KeyCode::Down),
+            b'C' => Some(KeyCode::Right),
+            b'D' => Some(KeyCode::Left),
+            b'H' => Some(KeyCode::Home),
+            b'F' => Some(KeyCode::End),
+            b'P' => Some(KeyCode::F(1)),
+            b'Q' => Some(KeyCode::F(2)),
+            b'R' => Some(KeyCode::F(3)),
+            b'S' => Some(KeyCode::F(4)),
+            b'M' => Some(KeyCode::Enter),
+            _ => None,
+        };
+        if let Some(c) = code {
+            self.events
+                .push_back(Event::Key(KeyEvent::new(c, Modifiers::NONE)));
+        }
+    }
+
+    fn feed_csi(&mut self, b: u8) {
+        if b == 0x1B {
+            self.csi_buf.clear();
+            self.state = ParserState::Escape;
+            return;
+        }
+        if b >= 0x40 && b <= 0x7E {
+            self.state = ParserState::Ground;
+            self.dispatch_csi(b);
+            self.csi_buf.clear();
+            return;
+        }
+        if self.csi_buf.len() >= MAX_CSI_LEN {
+            self.csi_buf.clear();
+            self.state = ParserState::Ground;
+            return;
+        }
+        self.csi_buf.push(b);
+    }
+
+    fn feed_paste(&mut self, b: u8) {
+        self.paste_buf.push(b);
+        if b == b'~' && self.paste_buf.len() >= PASTE_END_MARKER.len() {
+            let start = self.paste_buf.len() - PASTE_END_MARKER.len();
+            if &self.paste_buf[start..] == PASTE_END_MARKER {
+                self.paste_buf.truncate(start);
+                let bytes = std::mem::take(&mut self.paste_buf);
+                let text = lossy_utf8(bytes);
+                self.events.push_back(Event::Paste(text));
+                self.state = ParserState::Ground;
+            }
+        }
+    }
+
+    fn dispatch_csi(&mut self, final_byte: u8) {
+        let params = self.csi_buf.as_slice();
+
+        // SGR extended mouse: CSI < Cb ; Cx ; Cy M/m
+        if !params.is_empty() && params[0] == b'<' && (final_byte == b'M' || final_byte == b'm') {
+            if let Some(ev) = parse_sgr_mouse(&params[1..], final_byte) {
+                self.events.push_back(Event::Mouse(ev));
+            }
+            return;
+        }
+
+        // Focus events: CSI I (in) and CSI O (out)
+        if params.is_empty() && final_byte == b'I' {
+            self.events.push_back(Event::FocusGained);
+            return;
+        }
+        if params.is_empty() && final_byte == b'O' {
+            self.events.push_back(Event::FocusLost);
+            return;
+        }
+
+        // Kitty keyboard protocol: CSI codepoint[:...] [;
+        // modifiers[:event_type]] u
+        if final_byte == b'u' {
+            if let Some(ev) = parse_kitty_u(params) {
+                self.events.push_back(Event::Key(ev));
+            }
+            return;
+        }
+
+        // Tilde sequences: CSI code [; modifiers[:event_type]] ~
+        // Including bracketed paste start (200~) and xterm modifyOtherKeys
+        // (27;mod;cp~)
+        if final_byte == b'~' {
+            let parsed = parse_csi_params(params);
+            if parsed.count == 0 {
+                return;
+            }
+            if parsed.first[0] == 200 {
+                self.paste_buf.clear();
+                self.state = ParserState::Paste;
+                return;
+            }
+            if parsed.first[0] == 201 {
+                return;
+            }
+            // xterm modifyOtherKeys: CSI 27 ; mod ; codepoint ~
+            if parsed.first[0] == 27 && parsed.count >= 3 {
+                let mods = decode_xterm_modifiers(parsed.first[1]);
+                if let Some(code) = decode_kitty_codepoint(parsed.first[2]) {
+                    self.events.push_back(Event::Key(KeyEvent::new(code, mods)));
+                }
+                return;
+            }
+            if parsed.count >= 2 && parsed.second[1] == 3 {
+                // Kitty key release event: ignore.
+                return;
+            }
+            let mods = if parsed.count >= 2 {
+                decode_xterm_modifiers(parsed.first[1])
+            } else {
+                Modifiers::NONE
+            };
+            let code = match parsed.first[0] {
+                1 | 7 => Some(KeyCode::Home),
+                2 => Some(KeyCode::Insert),
+                3 => Some(KeyCode::Delete),
+                4 | 8 => Some(KeyCode::End),
+                5 => Some(KeyCode::PageUp),
+                6 => Some(KeyCode::PageDown),
+                11 => Some(KeyCode::F(1)),
+                12 => Some(KeyCode::F(2)),
+                13 => Some(KeyCode::F(3)),
+                14 => Some(KeyCode::F(4)),
+                15 => Some(KeyCode::F(5)),
+                17 => Some(KeyCode::F(6)),
+                18 => Some(KeyCode::F(7)),
+                19 => Some(KeyCode::F(8)),
+                20 => Some(KeyCode::F(9)),
+                21 => Some(KeyCode::F(10)),
+                23 => Some(KeyCode::F(11)),
+                24 => Some(KeyCode::F(12)),
+                _ => None,
+            };
+            if let Some(c) = code {
+                self.events.push_back(Event::Key(KeyEvent::new(c, mods)));
+            }
+            return;
+        }
+
+        // BackTab: CSI Z
+        if final_byte == b'Z' {
+            let parsed = parse_csi_params(params);
+            let mods = if parsed.count >= 2 {
+                decode_xterm_modifiers(parsed.first[1]) | Modifiers::SHIFT
+            } else {
+                Modifiers::SHIFT
+            };
+            self.events
+                .push_back(Event::Key(KeyEvent::new(KeyCode::BackTab, mods)));
+            return;
+        }
+
+        // Standard CSI navigation & F1..F4 keys: CSI [1 ; mod[:ev]]
+        // A/B/C/D/H/F/P/Q/R/S
+        let code = match final_byte {
+            b'A' => Some(KeyCode::Up),
+            b'B' => Some(KeyCode::Down),
+            b'C' => Some(KeyCode::Right),
+            b'D' => Some(KeyCode::Left),
+            b'H' => Some(KeyCode::Home),
+            b'F' => Some(KeyCode::End),
+            b'P' => Some(KeyCode::F(1)),
+            b'Q' => Some(KeyCode::F(2)),
+            b'R' => Some(KeyCode::F(3)),
+            b'S' => Some(KeyCode::F(4)),
+            _ => None,
+        };
+        if let Some(c) = code {
+            let parsed = parse_csi_params(params);
+            if parsed.count >= 2 && parsed.second[1] == 3 {
+                // Kitty key release event: ignore.
+                return;
+            }
+            let mods = if parsed.count >= 2 {
+                decode_xterm_modifiers(parsed.first[1])
+            } else {
+                Modifiers::NONE
+            };
+            self.events.push_back(Event::Key(KeyEvent::new(c, mods)));
+        }
+    }
+}
+
+struct CsiParams {
+    first: [u32; 4],
+    second: [u32; 4],
+    count: usize,
+}
+
+fn parse_csi_params(params: &[u8]) -> CsiParams {
+    let mut out = CsiParams {
+        first: [0; 4],
+        second: [0; 4],
+        count: 0,
+    };
+    if params.is_empty() {
+        return out;
+    }
+
+    let mut idx: usize = 0;
+    let mut sub: usize = 0;
+    let mut any = false;
+    for &b in params.iter() {
+        if b == b';' {
+            idx += 1;
+            sub = 0;
+            any = true;
+        } else if b == b':' {
+            sub += 1;
+            any = true;
+        } else if b >= b'0' && b <= b'9' {
+            any = true;
+            if idx < 4 {
+                let d = (b - b'0') as u32;
+                if sub == 0 {
+                    out.first[idx] = out.first[idx].saturating_mul(10).saturating_add(d);
+                } else if sub == 1 {
+                    out.second[idx] = out.second[idx].saturating_mul(10).saturating_add(d);
+                }
+            }
+        }
+    }
+    if any {
+        out.count = if idx + 1 > 4 { 4 } else { idx + 1 };
+    }
+    out
+}
+
+fn decode_xterm_modifiers(param: u32) -> Modifiers {
+    if param <= 1 {
+        return Modifiers::NONE;
+    }
+    let mask = param - 1;
+    let mut mods = Modifiers::NONE;
+    if (mask & 1) != 0 {
+        mods |= Modifiers::SHIFT;
+    }
+    if (mask & 2) != 0 {
+        mods |= Modifiers::ALT;
+    }
+    if (mask & 4) != 0 {
+        mods |= Modifiers::CONTROL;
+    }
+    if (mask & 8) != 0 {
+        mods |= Modifiers::SUPER;
+    }
+    mods
+}
+
+fn decode_kitty_codepoint(cp: u32) -> Option<KeyCode> {
+    match cp {
+        27 => Some(KeyCode::Esc),
+        13 => Some(KeyCode::Enter),
+        9 => Some(KeyCode::Tab),
+        127 | 8 => Some(KeyCode::Backspace),
+        57376..=57387 => Some(KeyCode::F((cp - 57376 + 13) as u8)),
+        57414 => Some(KeyCode::Enter),
+        57417 => Some(KeyCode::Left),
+        57418 => Some(KeyCode::Right),
+        57419 => Some(KeyCode::Up),
+        57420 => Some(KeyCode::Down),
+        57421 => Some(KeyCode::PageUp),
+        57422 => Some(KeyCode::PageDown),
+        57423 => Some(KeyCode::Home),
+        57424 => Some(KeyCode::End),
+        57425 => Some(KeyCode::Insert),
+        57426 => Some(KeyCode::Delete),
+        _ => char::from_u32(cp).map(KeyCode::Char),
+    }
+}
+
+fn parse_kitty_u(params: &[u8]) -> Option<KeyEvent> {
+    let parsed = parse_csi_params(params);
+    if parsed.count == 0 {
+        return None;
+    }
+    if parsed.count >= 2 && parsed.second[1] == 3 {
+        // Key release event: ignore.
+        return None;
+    }
+    let cp = parsed.first[0];
+    let mods = if parsed.count >= 2 {
+        decode_xterm_modifiers(parsed.first[1])
+    } else {
+        Modifiers::NONE
+    };
+    let code = decode_kitty_codepoint(cp)?;
+    Some(KeyEvent::new(code, mods))
+}
+
+fn parse_sgr_mouse(params: &[u8], final_byte: u8) -> Option<MouseEvent> {
+    let parsed = parse_csi_params(params);
+    if parsed.count < 3 {
+        return None;
+    }
+    let cb = parsed.first[0];
+    let cx = parsed.first[1];
+    let cy = parsed.first[2];
+
+    let mut modifiers = Modifiers::NONE;
+    if (cb & 4) != 0 {
+        modifiers |= Modifiers::SHIFT;
+    }
+    if (cb & 8) != 0 {
+        modifiers |= Modifiers::ALT;
+    }
+    if (cb & 16) != 0 {
+        modifiers |= Modifiers::CONTROL;
+    }
+
+    let btn_bits = cb & 3;
+    let is_motion = (cb & 32) != 0;
+    let is_scroll = (cb & 64) != 0;
+
+    let kind = if is_scroll {
+        match btn_bits {
+            0 => MouseEventKind::ScrollUp,
+            1 => MouseEventKind::ScrollDown,
+            2 => MouseEventKind::ScrollLeft,
+            3 => MouseEventKind::ScrollRight,
+            _ => return None,
+        }
+    } else if final_byte == b'm' {
+        match btn_bits {
+            0 => MouseEventKind::Up(MouseButton::Left),
+            1 => MouseEventKind::Up(MouseButton::Middle),
+            2 => MouseEventKind::Up(MouseButton::Right),
+            _ => return None,
+        }
+    } else if is_motion {
+        match btn_bits {
+            0 => MouseEventKind::Drag(MouseButton::Left),
+            1 => MouseEventKind::Drag(MouseButton::Middle),
+            2 => MouseEventKind::Drag(MouseButton::Right),
+            3 => MouseEventKind::Moved,
+            _ => return None,
+        }
+    } else {
+        match btn_bits {
+            0 => MouseEventKind::Down(MouseButton::Left),
+            1 => MouseEventKind::Down(MouseButton::Middle),
+            2 => MouseEventKind::Down(MouseButton::Right),
+            _ => return None,
+        }
+    };
+
+    let col = if cx > 0 {
+        if cx - 1 > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            (cx - 1) as u16
+        }
+    } else {
+        0
+    };
+    let row = if cy > 0 {
+        if cy - 1 > u16::MAX as u32 {
+            u16::MAX
+        } else {
+            (cy - 1) as u16
+        }
+    } else {
+        0
+    };
+
+    Some(MouseEvent {
+        kind,
+        col,
+        row,
+        modifiers,
+    })
+}
+
+fn decode_ascii_byte(b: u8, base_mod: Modifiers) -> Option<KeyEvent> {
+    match b {
+        0x00 => Some(KeyEvent::new(KeyCode::Null, base_mod)),
+        0x09 => Some(KeyEvent::new(KeyCode::Tab, base_mod)),
+        0x0A | 0x0D => Some(KeyEvent::new(KeyCode::Enter, base_mod)),
+        0x01..=0x1A => {
+            let ch = (b - 1 + b'a') as char;
+            Some(KeyEvent::new(
+                KeyCode::Char(ch),
+                base_mod | Modifiers::CONTROL,
+            ))
+        }
+        0x1C => Some(KeyEvent::new(
+            KeyCode::Char('\\'),
+            base_mod | Modifiers::CONTROL,
+        )),
+        0x1D => Some(KeyEvent::new(
+            KeyCode::Char(']'),
+            base_mod | Modifiers::CONTROL,
+        )),
+        0x1E => Some(KeyEvent::new(
+            KeyCode::Char('^'),
+            base_mod | Modifiers::CONTROL,
+        )),
+        0x1F => Some(KeyEvent::new(
+            KeyCode::Char('_'),
+            base_mod | Modifiers::CONTROL,
+        )),
+        0x7F => Some(KeyEvent::new(KeyCode::Backspace, base_mod)),
+        0x20..=0x7E => Some(KeyEvent::new(KeyCode::Char(b as char), base_mod)),
+        _ => None,
+    }
+}
+
+fn utf8_sequence_len(lead: u8) -> usize {
+    if lead < 0x80 {
+        1
+    } else if lead >= 0xC2 && lead <= 0xDF {
+        2
+    } else if lead >= 0xE0 && lead <= 0xEF {
+        3
+    } else if lead >= 0xF0 && lead <= 0xF4 {
+        4
+    } else {
+        0
+    }
+}
+
+fn lossy_utf8(bytes: Vec<u8>) -> String {
+    match String::from_utf8(bytes) {
+        Ok(s) => s,
+        Err(err) => {
+            let raw = err.into_bytes();
+            let mut out = String::new();
+            let mut i: usize = 0;
+            while i < raw.len() {
+                let b = raw[i];
+                let expected = utf8_sequence_len(b);
+                if expected > 0 && i + expected <= raw.len() {
+                    if let Ok(s) = std::str::from_utf8(&raw[i..i + expected]) {
+                        out.push_str(s);
+                        i += expected;
+                        continue;
+                    }
+                }
+                out.push('\u{FFFD}');
+                i += 1;
+            }
+            out
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Platform event readers
+// ---------------------------------------------------------------------------
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use std::{
+        collections::VecDeque,
+        io,
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+
+    use super::{Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
+    const INVALID_HANDLE_VALUE: usize = usize::MAX;
+    const WAIT_OBJECT_0: u32 = 0x0000_0000;
+    const WAIT_TIMEOUT: u32 = 0x0000_0102;
+    const WAIT_FAILED: u32 = 0xFFFF_FFFF;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+
+    pub(super) const KEY_EVENT: u16 = 0x0001;
+    pub(super) const MOUSE_EVENT: u16 = 0x0002;
+    pub(super) const WINDOW_BUFFER_SIZE_EVENT: u16 = 0x0004;
+    pub(super) const FOCUS_EVENT: u16 = 0x0010;
+
+    const RIGHT_ALT_PRESSED: u32 = 0x0001;
+    const LEFT_ALT_PRESSED: u32 = 0x0002;
+    const RIGHT_CTRL_PRESSED: u32 = 0x0004;
+    const LEFT_CTRL_PRESSED: u32 = 0x0008;
+    const SHIFT_PRESSED: u32 = 0x0010;
+
+    const FROM_LEFT_1ST_BUTTON_PRESSED: u32 = 0x0001;
+    const RIGHTMOST_BUTTON_PRESSED: u32 = 0x0002;
+    const FROM_LEFT_2ND_BUTTON_PRESSED: u32 = 0x0004;
+
+    const MOUSE_MOVED: u32 = 0x0001;
+    const DOUBLE_CLICK: u32 = 0x0002;
+    const MOUSE_WHEELED: u32 = 0x0004;
+    const MOUSE_HWHEELED: u32 = 0x0008;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct InputRecord {
+        pub(super) event_type: u16,
+        pub(super) _pad: u16,
+        pub(super) data: [u32; 4],
+    }
+
+    impl InputRecord {
+        pub(super) const fn zeroed() -> InputRecord {
+            InputRecord {
+                event_type: 0,
+                _pad: 0,
+                data: [0; 4],
+            }
+        }
+    }
+
+    extern "C" {
+        fn GetStdHandle(n: u32) -> usize;
+        fn WaitForSingleObject(h: usize, ms: u32) -> u32;
+        fn GetNumberOfConsoleInputEvents(h: usize, num: *mut u32) -> i32;
+        fn ReadConsoleInputW(h: usize, buf: *mut InputRecord, len: u32, read: *mut u32) -> i32;
+    }
+
+    pub(super) struct WinState {
+        pub(super) queue: VecDeque<Event>,
+        pub(super) prev_buttons: u32,
+        pub(super) pending_surrogate: Option<u16>,
+    }
+
+    impl WinState {
+        pub(super) fn new() -> WinState {
+            WinState {
+                queue: VecDeque::new(),
+                prev_buttons: 0,
+                pending_surrogate: None,
+            }
+        }
+
+        pub(super) fn translate_record(&mut self, rec: InputRecord) {
+            match rec.event_type {
+                KEY_EVENT => self.translate_key(rec.data),
+                MOUSE_EVENT => self.translate_mouse(rec.data),
+                WINDOW_BUFFER_SIZE_EVENT => {
+                    let cols = (rec.data[0] & 0xFFFF) as i16;
+                    let rows = ((rec.data[0] >> 16) & 0xFFFF) as i16;
+                    if cols > 0 && rows > 0 {
+                        self.queue
+                            .push_back(Event::Resize(cols as u16, rows as u16));
+                    }
+                }
+                FOCUS_EVENT => {
+                    if rec.data[0] != 0 {
+                        self.queue.push_back(Event::FocusGained);
+                    } else {
+                        self.queue.push_back(Event::FocusLost);
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        fn translate_key(&mut self, data: [u32; 4]) {
+            let key_down = data[0] != 0;
+            if !key_down {
+                return;
+            }
+            let repeat = (data[1] & 0xFFFF) as u16;
+            let vk = ((data[1] >> 16) & 0xFFFF) as u16;
+            let u_char = ((data[2] >> 16) & 0xFFFF) as u16;
+            let ctrl_state = data[3];
+
+            let mut mods = decode_win_modifiers(ctrl_state);
+
+            // AltGr on Windows sets RIGHT_ALT_PRESSED | LEFT_CTRL_PRESSED when
+            // producing a printable Unicode character.
+            let is_altgr = (ctrl_state & RIGHT_ALT_PRESSED) != 0
+                && (ctrl_state & LEFT_CTRL_PRESSED) != 0
+                && u_char != 0;
+            if is_altgr {
+                mods = mods.difference(Modifiers::CONTROL | Modifiers::ALT);
+            }
+
+            // UTF-16 surrogate pair handling.
+            if u_char >= 0xD800 && u_char <= 0xDBFF {
+                self.pending_surrogate = Some(u_char);
+                return;
+            }
+            if u_char >= 0xDC00 && u_char <= 0xDFFF {
+                if let Some(hi) = self.pending_surrogate.take() {
+                    let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (u_char as u32 - 0xDC00));
+                    if let Some(c) = char::from_u32(cp) {
+                        self.push_repeated_key(KeyEvent::new(KeyCode::Char(c), mods), repeat);
+                    }
+                }
+                return;
+            }
+            self.pending_surrogate = None;
+
+            // Ignore standalone modifier key presses.
+            if is_modifier_vk(vk) {
+                return;
+            }
+
+            let code = match vk {
+                0x08 => Some(KeyCode::Backspace),
+                0x09 => {
+                    if mods.contains(Modifiers::SHIFT) {
+                        Some(KeyCode::BackTab)
+                    } else {
+                        Some(KeyCode::Tab)
+                    }
+                }
+                0x0D => Some(KeyCode::Enter),
+                0x1B => Some(KeyCode::Esc),
+                0x21 => Some(KeyCode::PageUp),
+                0x22 => Some(KeyCode::PageDown),
+                0x23 => Some(KeyCode::End),
+                0x24 => Some(KeyCode::Home),
+                0x25 => Some(KeyCode::Left),
+                0x26 => Some(KeyCode::Up),
+                0x27 => Some(KeyCode::Right),
+                0x28 => Some(KeyCode::Down),
+                0x2D => Some(KeyCode::Insert),
+                0x2E => Some(KeyCode::Delete),
+                0x70..=0x7B => Some(KeyCode::F((vk - 0x70 + 1) as u8)),
+                _ => {
+                    if mods.contains(Modifiers::CONTROL) {
+                        if vk >= 0x41 && vk <= 0x5A {
+                            let ch = if mods.contains(Modifiers::SHIFT) {
+                                vk as u8 as char
+                            } else {
+                                (vk as u8 + 32) as char
+                            };
+                            Some(KeyCode::Char(ch))
+                        } else if u_char >= 0x20 {
+                            char::from_u32(u_char as u32).map(KeyCode::Char)
+                        } else if u_char >= 0x01 && u_char <= 0x1A {
+                            Some(KeyCode::Char((u_char as u8 - 1 + b'a') as char))
+                        } else if vk >= 0x30 && vk <= 0x39 {
+                            Some(KeyCode::Char(vk as u8 as char))
+                        } else if vk == 0x20 {
+                            Some(KeyCode::Char(' '))
+                        } else if vk == 0xDB {
+                            Some(KeyCode::Char('['))
+                        } else if vk == 0xDC {
+                            Some(KeyCode::Char('\\'))
+                        } else if vk == 0xDD {
+                            Some(KeyCode::Char(']'))
+                        } else {
+                            None
+                        }
+                    } else if u_char != 0 {
+                        char::from_u32(u_char as u32).map(KeyCode::Char)
+                    } else {
+                        None
+                    }
+                }
+            };
+
+            if let Some(c) = code {
+                self.push_repeated_key(KeyEvent::new(c, mods), repeat);
+            }
+        }
+
+        fn push_repeated_key(&mut self, ev: KeyEvent, repeat: u16) {
+            let count = if repeat == 0 { 1 } else { repeat };
+            let mut i: u16 = 0;
+            while i < count {
+                self.queue.push_back(Event::Key(ev));
+                i += 1;
+            }
+        }
+
+        fn translate_mouse(&mut self, data: [u32; 4]) {
+            let x = (data[0] & 0xFFFF) as i16;
+            let y = ((data[0] >> 16) & 0xFFFF) as i16;
+            let btn_state = data[1];
+            let ctrl_state = data[2];
+            let flags = data[3];
+
+            let col = if x < 0 { 0 } else { x as u16 };
+            let row = if y < 0 { 0 } else { y as u16 };
+            let modifiers = decode_win_modifiers(ctrl_state);
+
+            if (flags & MOUSE_WHEELED) != 0 {
+                let delta = (btn_state >> 16) as i16;
+                let kind = if delta > 0 {
+                    MouseEventKind::ScrollUp
+                } else {
+                    MouseEventKind::ScrollDown
+                };
+                self.queue.push_back(Event::Mouse(MouseEvent {
+                    kind,
+                    col,
+                    row,
+                    modifiers,
+                }));
+                return;
+            }
+
+            if (flags & MOUSE_HWHEELED) != 0 {
+                let delta = (btn_state >> 16) as i16;
+                let kind = if delta > 0 {
+                    MouseEventKind::ScrollRight
+                } else {
+                    MouseEventKind::ScrollLeft
+                };
+                self.queue.push_back(Event::Mouse(MouseEvent {
+                    kind,
+                    col,
+                    row,
+                    modifiers,
+                }));
+                return;
+            }
+
+            if (flags & MOUSE_MOVED) != 0 {
+                let kind = if (btn_state & FROM_LEFT_1ST_BUTTON_PRESSED) != 0 {
+                    MouseEventKind::Drag(MouseButton::Left)
+                } else if (btn_state & RIGHTMOST_BUTTON_PRESSED) != 0 {
+                    MouseEventKind::Drag(MouseButton::Right)
+                } else if (btn_state & FROM_LEFT_2ND_BUTTON_PRESSED) != 0 {
+                    MouseEventKind::Drag(MouseButton::Middle)
+                } else {
+                    MouseEventKind::Moved
+                };
+                self.queue.push_back(Event::Mouse(MouseEvent {
+                    kind,
+                    col,
+                    row,
+                    modifiers,
+                }));
+                return;
+            }
+
+            if (flags & DOUBLE_CLICK) != 0 {
+                let btn = if (btn_state & FROM_LEFT_1ST_BUTTON_PRESSED) != 0 {
+                    Some(MouseButton::Left)
+                } else if (btn_state & RIGHTMOST_BUTTON_PRESSED) != 0 {
+                    Some(MouseButton::Right)
+                } else if (btn_state & FROM_LEFT_2ND_BUTTON_PRESSED) != 0 {
+                    Some(MouseButton::Middle)
+                } else {
+                    None
+                };
+                if let Some(b) = btn {
+                    self.queue.push_back(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(b),
+                        col,
+                        row,
+                        modifiers,
+                    }));
+                }
+                self.prev_buttons = btn_state;
+                return;
+            }
+
+            // Button press / release delta against prev_buttons.
+            let prev = self.prev_buttons;
+            self.prev_buttons = btn_state;
+            let pressed = btn_state & !prev;
+            let released = prev & !btn_state;
+
+            let buttons = [
+                (FROM_LEFT_1ST_BUTTON_PRESSED, MouseButton::Left),
+                (RIGHTMOST_BUTTON_PRESSED, MouseButton::Right),
+                (FROM_LEFT_2ND_BUTTON_PRESSED, MouseButton::Middle),
+            ];
+            for (mask, btn) in buttons.iter() {
+                if (pressed & *mask) != 0 {
+                    self.queue.push_back(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Down(*btn),
+                        col,
+                        row,
+                        modifiers,
+                    }));
+                }
+                if (released & *mask) != 0 {
+                    self.queue.push_back(Event::Mouse(MouseEvent {
+                        kind: MouseEventKind::Up(*btn),
+                        col,
+                        row,
+                        modifiers,
+                    }));
+                }
+            }
+        }
+    }
+
+    fn decode_win_modifiers(state: u32) -> Modifiers {
+        let mut mods = Modifiers::NONE;
+        if (state & SHIFT_PRESSED) != 0 {
+            mods |= Modifiers::SHIFT;
+        }
+        if (state & (LEFT_ALT_PRESSED | RIGHT_ALT_PRESSED)) != 0 {
+            mods |= Modifiers::ALT;
+        }
+        if (state & (LEFT_CTRL_PRESSED | RIGHT_CTRL_PRESSED)) != 0 {
+            mods |= Modifiers::CONTROL;
+        }
+        mods
+    }
+
+    fn is_modifier_vk(vk: u16) -> bool {
+        match vk {
+            0x10 | 0x11 | 0x12 | 0x14 | 0x5B | 0x5C | 0x90 | 0x91 | 0xA0..=0xA5 => true,
+            _ => false,
+        }
+    }
+
+    static STATE: Mutex<Option<WinState>> = Mutex::new(None);
+
+    fn stdin_handle() -> io::Result<usize> {
+        let h = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        Ok(h)
+    }
+
+    fn drain_available(h: usize, state: &mut WinState) -> io::Result<()> {
+        let mut avail: u32 = 0;
+        if unsafe { GetNumberOfConsoleInputEvents(h, &mut avail as *mut u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if avail == 0 {
+            return Ok(());
+        }
+        let mut buf = [InputRecord::zeroed(); 32];
+        let to_read = if avail > 32 { 32 } else { avail };
+        let mut count: u32 = 0;
+        if unsafe { ReadConsoleInputW(h, buf.as_mut_ptr(), to_read, &mut count as *mut u32) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let mut i: usize = 0;
+        while i < count as usize {
+            state.translate_record(buf[i]);
+            i += 1;
+        }
+        Ok(())
+    }
+
+    fn remaining_ms(deadline: Instant) -> u32 {
+        let now = Instant::now();
+        if now >= deadline {
+            return 0;
+        }
+        let ms = deadline.duration_since(now).as_millis();
+        if ms > (INFINITE - 1) as u128 {
+            INFINITE - 1
+        } else {
+            ms as u32
+        }
+    }
+
+    pub fn poll(timeout: Duration) -> io::Result<bool> {
+        let h = stdin_handle()?;
+        let mut guard = match STATE.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let state = guard.get_or_insert_with(WinState::new);
+        if !state.queue.is_empty() {
+            return Ok(true);
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let ms = remaining_ms(deadline);
+            let r = unsafe { WaitForSingleObject(h, ms) };
+            if r == WAIT_TIMEOUT {
+                return Ok(false);
+            }
+            if r == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            if r == WAIT_OBJECT_0 {
+                drain_available(h, state)?;
+                if !state.queue.is_empty() {
+                    return Ok(true);
+                }
+            }
+            if ms == 0 || Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    pub fn read() -> io::Result<Event> {
+        let h = stdin_handle()?;
+        let mut guard = match STATE.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let state = guard.get_or_insert_with(WinState::new);
+        loop {
+            if let Some(ev) = state.queue.pop_front() {
+                return Ok(ev);
+            }
+            let r = unsafe { WaitForSingleObject(h, INFINITE) };
+            if r == WAIT_FAILED {
+                return Err(io::Error::last_os_error());
+            }
+            let mut buf = [InputRecord::zeroed(); 32];
+            let mut count: u32 = 0;
+            if unsafe { ReadConsoleInputW(h, buf.as_mut_ptr(), 32, &mut count as *mut u32) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            let mut i: usize = 0;
+            while i < count as usize {
+                state.translate_record(buf[i]);
+                i += 1;
+            }
+        }
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "js")))]
+mod platform {
+    use std::{
+        io,
+        sync::{
+            Mutex, Once,
+            atomic::{AtomicI32, Ordering},
+        },
+        time::{Duration, Instant},
+    };
+
+    use super::{Event, EventParser};
+
+    const STDIN_FILENO: i32 = 0;
+    const POLLIN: i16 = 0x0001;
+    const POLLERR: i16 = 0x0008;
+    const POLLHUP: i16 = 0x0010;
+    const SIGWINCH: i32 = 28;
+    const F_GETFL: i32 = 3;
+    const F_SETFL: i32 = 4;
+    const F_SETFD: i32 = 2;
+    const FD_CLOEXEC: i32 = 1;
+    const ESC_TIMEOUT_MS: i32 = 25;
+
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0x0800;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    struct PollFd {
+        fd: i32,
+        events: i16,
+        revents: i16,
+    }
+
+    extern "C" {
+        #[link_name = "poll"]
+        fn c_poll(fds: *mut PollFd, nfds: usize, timeout: i32) -> i32;
+        #[link_name = "read"]
+        fn c_read(fd: i32, buf: *mut u8, count: usize) -> isize;
+        #[link_name = "write"]
+        fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn pipe(fds: *mut i32) -> i32;
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+        fn signal(sig: i32, handler: usize) -> usize;
+    }
+
+    static WINCH_INIT: Once = Once::new();
+    static WINCH_READ_FD: AtomicI32 = AtomicI32::new(-1);
+    static WINCH_WRITE_FD: AtomicI32 = AtomicI32::new(-1);
+
+    extern "C" fn handle_sigwinch(_sig: i32) {
+        let fd = WINCH_WRITE_FD.load(Ordering::Relaxed);
+        if fd >= 0 {
+            let byte: u8 = 1;
+            unsafe {
+                let _ = c_write(fd, &byte as *const u8, 1);
+            }
+        }
+    }
+
+    fn set_nonblock_cloexec(fd: i32) {
+        unsafe {
+            let _ = fcntl(fd, F_SETFD, FD_CLOEXEC);
+            let flags = fcntl(fd, F_GETFL, 0);
+            if flags >= 0 {
+                let _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+            }
+        }
+    }
+
+    fn ensure_sigwinch() {
+        WINCH_INIT.call_once(|| {
+            let mut fds: [i32; 2] = [-1, -1];
+            if unsafe { pipe(fds.as_mut_ptr()) } == 0 {
+                set_nonblock_cloexec(fds[0]);
+                set_nonblock_cloexec(fds[1]);
+                WINCH_READ_FD.store(fds[0], Ordering::Release);
+                WINCH_WRITE_FD.store(fds[1], Ordering::Release);
+                unsafe {
+                    signal(SIGWINCH, handle_sigwinch as usize);
+                }
+            }
+        });
+    }
+
+    fn drain_winch_pipe(fd: i32) {
+        let mut scratch = [0u8; 64];
+        loop {
+            let n = unsafe { c_read(fd, scratch.as_mut_ptr(), scratch.len()) };
+            if n <= 0 {
+                break;
+            }
+        }
+    }
+
+    struct UnixState {
+        parser: EventParser,
+        last_size: Option<(u16, u16)>,
+    }
+
+    impl UnixState {
+        fn new() -> UnixState {
+            UnixState {
+                parser: EventParser::new(),
+                last_size: crate::detect::size(),
+            }
+        }
+
+        fn check_resize(&mut self, force: bool) -> bool {
+            if let Some(sz) = crate::detect::size() {
+                if force || self.last_size != Some(sz) {
+                    self.last_size = Some(sz);
+                    self.parser.push_event(Event::Resize(sz.0, sz.1));
+                    return true;
+                }
+            }
+            false
+        }
+    }
+
+    static STATE: Mutex<Option<UnixState>> = Mutex::new(None);
+
+    fn wait_fds(timeout_ms: i32) -> io::Result<(bool, bool)> {
+        let winch_fd = WINCH_READ_FD.load(Ordering::Acquire);
+        let mut fds = [
+            PollFd {
+                fd: STDIN_FILENO,
+                events: POLLIN,
+                revents: 0,
+            },
+            PollFd {
+                fd: winch_fd,
+                events: POLLIN,
+                revents: 0,
+            },
+        ];
+        let nfds: usize = if winch_fd >= 0 { 2 } else { 1 };
+        let r = unsafe { c_poll(fds.as_mut_ptr(), nfds, timeout_ms) };
+        if r < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted {
+                return Ok((false, false));
+            }
+            return Err(err);
+        }
+        if r == 0 {
+            return Ok((false, false));
+        }
+        let stdin_ready = (fds[0].revents & (POLLIN | POLLHUP | POLLERR)) != 0;
+        let winch_ready = nfds == 2 && (fds[1].revents & POLLIN) != 0;
+        if winch_ready {
+            drain_winch_pipe(winch_fd);
+        }
+        Ok((stdin_ready, winch_ready))
+    }
+
+    fn read_stdin_into(parser: &mut EventParser) -> io::Result<bool> {
+        let mut buf = [0u8; 256];
+        let n = unsafe { c_read(STDIN_FILENO, buf.as_mut_ptr(), buf.len()) };
+        if n < 0 {
+            let err = io::Error::last_os_error();
+            if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
+                return Ok(true);
+            }
+            return Err(err);
+        }
+        if n == 0 {
+            return Ok(false);
+        }
+        parser.feed(&buf[..n as usize]);
+        Ok(true)
+    }
+
+    fn remaining_ms(deadline: Instant) -> i32 {
+        let now = Instant::now();
+        if now >= deadline {
+            return 0;
+        }
+        let ms = deadline.duration_since(now).as_millis();
+        if ms > i32::MAX as u128 {
+            i32::MAX
+        } else {
+            ms as i32
+        }
+    }
+
+    pub fn poll(timeout: Duration) -> io::Result<bool> {
+        ensure_sigwinch();
+        let mut guard = match STATE.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let state = guard.get_or_insert_with(UnixState::new);
+        if state.parser.has_pending_event() {
+            return Ok(true);
+        }
+
+        let deadline = Instant::now() + timeout;
+        loop {
+            let rem = remaining_ms(deadline);
+            let waiting_esc = state.parser.has_pending_escape();
+            let wait_ms = if waiting_esc && rem > ESC_TIMEOUT_MS {
+                ESC_TIMEOUT_MS
+            } else {
+                rem
+            };
+
+            let (stdin_ready, winch_ready) = wait_fds(wait_ms)?;
+            if winch_ready && state.check_resize(true) {
+                return Ok(true);
+            }
+            if stdin_ready {
+                let got_data = read_stdin_into(&mut state.parser)?;
+                if !got_data {
+                    if let Some(ev) = state.parser.flush_escape() {
+                        state.parser.push_event(ev);
+                        return Ok(true);
+                    }
+                    return Ok(true);
+                }
+                if state.parser.has_pending_event() {
+                    return Ok(true);
+                }
+                continue;
+            }
+            if state.check_resize(false) {
+                return Ok(true);
+            }
+            if waiting_esc && rem >= ESC_TIMEOUT_MS {
+                if let Some(ev) = state.parser.flush_escape() {
+                    state.parser.push_event(ev);
+                    return Ok(true);
+                }
+            }
+            if rem == 0 || Instant::now() >= deadline {
+                return Ok(false);
+            }
+        }
+    }
+
+    pub fn read() -> io::Result<Event> {
+        ensure_sigwinch();
+        let mut guard = match STATE.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let state = guard.get_or_insert_with(UnixState::new);
+        loop {
+            if let Some(ev) = state.parser.next_event() {
+                return Ok(ev);
+            }
+
+            let waiting_esc = state.parser.has_pending_escape();
+            let wait_ms = if waiting_esc { ESC_TIMEOUT_MS } else { -1 };
+            let (stdin_ready, winch_ready) = wait_fds(wait_ms)?;
+
+            if winch_ready {
+                let _ = state.check_resize(true);
+            }
+            if stdin_ready {
+                let got_data = read_stdin_into(&mut state.parser)?;
+                if !got_data {
+                    if let Some(ev) = state.parser.flush_escape() {
+                        return Ok(ev);
+                    }
+                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                }
+            } else if waiting_esc {
+                if let Some(ev) = state.parser.flush_escape() {
+                    return Ok(ev);
+                }
+            } else {
+                let _ = state.check_resize(false);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "js")]
+mod platform {
+    use std::{io, time::Duration};
+
+    use super::Event;
+
+    pub fn poll(_timeout: Duration) -> io::Result<bool> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    pub fn read() -> io::Result<Event> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Unit tests
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_all(bytes: &[u8]) -> Vec<Event> {
+        let mut p = EventParser::new();
+        p.feed(bytes);
+        let mut out = Vec::new();
+        while let Some(ev) = p.next_event() {
+            out.push(ev);
+        }
+        out
+    }
+
+    fn parse_byte_by_byte(bytes: &[u8]) -> Vec<Event> {
+        let mut p = EventParser::new();
+        let mut out = Vec::new();
+        for &b in bytes.iter() {
+            p.feed_byte(b);
+            while let Some(ev) = p.next_event() {
+                out.push(ev);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn modifiers_bitops_and_predicates() {
+        assert!(Modifiers::NONE.is_empty());
+        let m = Modifiers::CONTROL | Modifiers::SHIFT;
+        assert!(!m.is_empty());
+        assert!(m.contains(Modifiers::CONTROL));
+        assert!(m.contains(Modifiers::SHIFT));
+        assert!(!m.contains(Modifiers::ALT));
+        assert_eq!(m.union(Modifiers::ALT), Modifiers::CONTROL | Modifiers::SHIFT | Modifiers::ALT);
+        assert_eq!(m.intersection(Modifiers::SHIFT | Modifiers::SUPER), Modifiers::SHIFT);
+        assert_eq!(m.difference(Modifiers::SHIFT), Modifiers::CONTROL);
+
+        let mut acc = Modifiers::NONE;
+        acc |= Modifiers::ALT;
+        acc |= Modifiers::SUPER;
+        assert!(acc.contains(Modifiers::ALT | Modifiers::SUPER));
+        acc &= Modifiers::SUPER;
+        assert_eq!(acc, Modifiers::SUPER);
+    }
+
+    #[test]
+    fn parse_ascii_and_utf8_chars() {
+        let events = parse_all("aZ 1€🚀".as_bytes());
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('Z'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char(' '), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('1'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('€'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('🚀'), Modifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_utf8_split_byte_by_byte() {
+        let events = parse_byte_by_byte("日本語🎉".as_bytes());
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('日'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('本'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('語'), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('🎉'), Modifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_control_keys_and_specials() {
+        let events = parse_all(&[0x00, 0x01, 0x03, 0x09, 0x0A, 0x0D, 0x1A, 0x7F]);
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Null, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Char('c'), Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Tab, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('z'), Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_alt_combinations_and_utf8() {
+        let mut input = Vec::new();
+        input.extend_from_slice(b"\x1bx\x1b\x03\x1b\x7f\x1b");
+        input.extend_from_slice("é".as_bytes());
+        let events = parse_all(&input);
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('x'), Modifiers::ALT)),
+                Event::Key(KeyEvent::new(
+                    KeyCode::Char('c'),
+                    Modifiers::ALT | Modifiers::CONTROL,
+                )),
+                Event::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::ALT)),
+                Event::Key(KeyEvent::new(KeyCode::Char('é'), Modifiers::ALT)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_bare_escape_and_flush() {
+        let mut p = EventParser::new();
+        assert!(!p.has_pending_escape());
+        p.feed(b"\x1b");
+        assert!(p.has_pending_escape());
+        assert_eq!(p.next_event(), None);
+        assert_eq!(
+            p.flush_escape(),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+        );
+        assert!(!p.has_pending_escape());
+        assert_eq!(p.flush_escape(), None);
+    }
+
+    #[test]
+    fn parse_double_escape() {
+        let mut p = EventParser::new();
+        p.feed(b"\x1b\x1b");
+        assert_eq!(
+            p.next_event(),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+        );
+        assert!(p.has_pending_escape());
+        assert_eq!(
+            p.flush_escape(),
+            Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+        );
+    }
+
+    #[test]
+    fn parse_ss3_function_and_nav_keys() {
+        let events = parse_all(b"\x1bOP\x1bOQ\x1bOR\x1bOS\x1bOA\x1bOB\x1bOC\x1bOD\x1bOH\x1bOF");
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::F(1), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(2), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(3), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(4), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Down, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Left, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Home, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::End, Modifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_csi_arrows_home_end_backtab_with_modifiers() {
+        let events = parse_all(
+            b"\x1b[A\x1b[B\x1b[C\x1b[D\x1b[H\x1b[F\x1b[Z\x1b[1;5C\x1b[1;2A\x1b[1;3D\x1b[1;6B\x1b[1;9H",
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Down, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Left, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Home, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::End, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::BackTab, Modifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Up, Modifiers::SHIFT)),
+                Event::Key(KeyEvent::new(KeyCode::Left, Modifiers::ALT)),
+                Event::Key(KeyEvent::new(
+                    KeyCode::Down,
+                    Modifiers::SHIFT | Modifiers::CONTROL,
+                )),
+                Event::Key(KeyEvent::new(KeyCode::Home, Modifiers::SUPER)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_csi_tilde_nav_and_f_keys() {
+        let events = parse_all(
+            b"\x1b[1~\x1b[2~\x1b[3~\x1b[4~\x1b[5~\x1b[6~\x1b[3;5~\x1b[15~\x1b[17~\x1b[18~\x1b[19~\x1b[20~\x1b[21~\x1b[23~\x1b[24;2~",
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Home, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Insert, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Delete, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::End, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::PageUp, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::PageDown, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Delete, Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::F(5), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(6), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(7), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(8), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(9), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(10), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(11), Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::F(12), Modifiers::SHIFT)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_kitty_csi_u_protocol() {
+        let events = parse_all(
+            b"\x1b[105;5u\x1b[27u\x1b[91;5u\x1b[13;2u\x1b[9u\x1b[127;3u\x1b[97:65;2u\x1b[97;5:3u",
+        );
+        assert_eq!(
+            events,
+            vec![
+                // Ctrl+i distinct from Tab
+                Event::Key(KeyEvent::new(KeyCode::Char('i'), Modifiers::CONTROL)),
+                // Disambiguated Esc
+                Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)),
+                // Ctrl+[ distinct from Esc
+                Event::Key(KeyEvent::new(KeyCode::Char('['), Modifiers::CONTROL)),
+                // Shift+Enter
+                Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::SHIFT)),
+                // Tab
+                Event::Key(KeyEvent::new(KeyCode::Tab, Modifiers::NONE)),
+                // Alt+Backspace
+                Event::Key(KeyEvent::new(KeyCode::Backspace, Modifiers::ALT)),
+                // Shifted key subparam ignored cleanly (takes primary codepoint + Shift)
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::SHIFT)),
+                // Key release (event_type == 3) is ignored
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_sgr_mouse_clicks_and_releases() {
+        let events = parse_all(
+            b"\x1b[<0;1;1M\x1b[<0;1;1m\x1b[<1;10;20M\x1b[<1;10;20m\x1b[<2;5;8M\x1b[<2;5;8m",
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    col: 0,
+                    row: 0,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    col: 0,
+                    row: 0,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Middle),
+                    col: 9,
+                    row: 19,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Middle),
+                    col: 9,
+                    row: 19,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Right),
+                    col: 4,
+                    row: 7,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Right),
+                    col: 4,
+                    row: 7,
+                    modifiers: Modifiers::NONE,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_sgr_mouse_drag_move_scroll_and_modifiers() {
+        // 32 = drag left, 34 = drag right, 35 = moved, 64 = scroll up, 65 =
+        // scroll down, 66 = scroll left, 67 = scroll right, 16 = Ctrl,
+        // 4 = Shift, 8 = Alt
+        let events = parse_all(
+            b"\x1b[<32;12;4M\x1b[<35;15;6M\x1b[<80;3;3M\x1b[<65;3;3M\x1b[<66;3;3M\x1b[<67;3;3M\x1b[<28;2;2M",
+        );
+        assert_eq!(
+            events,
+            vec![
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Drag(MouseButton::Left),
+                    col: 11,
+                    row: 3,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Moved,
+                    col: 14,
+                    row: 5,
+                    modifiers: Modifiers::NONE,
+                }),
+                // 80 = 64 (scroll up) | 16 (CONTROL)
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollUp,
+                    col: 2,
+                    row: 2,
+                    modifiers: Modifiers::CONTROL,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollDown,
+                    col: 2,
+                    row: 2,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollLeft,
+                    col: 2,
+                    row: 2,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::ScrollRight,
+                    col: 2,
+                    row: 2,
+                    modifiers: Modifiers::NONE,
+                }),
+                // 28 = 4 (SHIFT) | 8 (ALT) | 16 (CONTROL) + 0 (Left Down)
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    col: 1,
+                    row: 1,
+                    modifiers: Modifiers::SHIFT | Modifiers::ALT | Modifiers::CONTROL,
+                }),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_focus_events() {
+        let events = parse_all(b"\x1b[I\x1b[O");
+        assert_eq!(events, vec![Event::FocusGained, Event::FocusLost]);
+    }
+
+    #[test]
+    fn parse_bracketed_paste_and_embedded_escapes() {
+        let events = parse_all(b"\x1b[200~hello\nworld \x1b[20fake\x1b[201~q");
+        assert_eq!(
+            events,
+            vec![
+                Event::Paste(String::from("hello\nworld \x1b[20fake")),
+                Event::Key(KeyEvent::new(KeyCode::Char('q'), Modifiers::NONE)),
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_split_escape_sequences_byte_by_byte() {
+        let stream = b"\x1b[1;5C\x1b[<0;12;34M\x1b[105;5u\x1b[200~pasted text\x1b[201~\x1b[I";
+        let events = parse_byte_by_byte(stream);
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::CONTROL)),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    col: 11,
+                    row: 33,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Key(KeyEvent::new(KeyCode::Char('i'), Modifiers::CONTROL)),
+                Event::Paste(String::from("pasted text")),
+                Event::FocusGained,
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_invalid_utf8_recovery() {
+        // Lone invalid continuation byte followed by 'a'
+        let events = parse_all(&[0xC3, b'a']);
+        assert_eq!(
+            events,
+            vec![Event::Key(KeyEvent::new(
+                KeyCode::Char('a'),
+                Modifiers::NONE,
+            ))]
+        );
+    }
+
+    #[test]
+    fn parse_xterm_modify_other_keys() {
+        let events = parse_all(b"\x1b[27;5;13~\x1b[27;6;9~");
+        assert_eq!(
+            events,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Enter, Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(
+                    KeyCode::Tab,
+                    Modifiers::SHIFT | Modifiers::CONTROL,
+                )),
+            ]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_input_record_translation() {
+        let mut st = platform::WinState::new();
+
+        // Key down: Ctrl+A (vk=0x41, u_char=0x01, LEFT_CTRL_PRESSED=0x08)
+        st.translate_record(platform::InputRecord {
+            event_type: platform::KEY_EVENT,
+            _pad: 0,
+            data: [1, 1 | (0x41u32 << 16), 0x01u32 << 16, 0x08],
+        });
+
+        // UTF-16 surrogate pair for '🚀' (U+1F680 -> 0xD83D, 0xDE80)
+        st.translate_record(platform::InputRecord {
+            event_type: platform::KEY_EVENT,
+            _pad: 0,
+            data: [1, 1, 0xD83Du32 << 16, 0],
+        });
+        st.translate_record(platform::InputRecord {
+            event_type: platform::KEY_EVENT,
+            _pad: 0,
+            data: [1, 1, 0xDE80u32 << 16, 0],
+        });
+
+        // Mouse left press at (10, 5), then release
+        st.translate_record(platform::InputRecord {
+            event_type: platform::MOUSE_EVENT,
+            _pad: 0,
+            data: [10 | (5u32 << 16), 0x0001, 0, 0],
+        });
+        st.translate_record(platform::InputRecord {
+            event_type: platform::MOUSE_EVENT,
+            _pad: 0,
+            data: [10 | (5u32 << 16), 0x0000, 0, 0],
+        });
+
+        // Resize to 120x40
+        st.translate_record(platform::InputRecord {
+            event_type: platform::WINDOW_BUFFER_SIZE_EVENT,
+            _pad: 0,
+            data: [120 | (40u32 << 16), 0, 0, 0],
+        });
+
+        // Focus gained & lost
+        st.translate_record(platform::InputRecord {
+            event_type: platform::FOCUS_EVENT,
+            _pad: 0,
+            data: [1, 0, 0, 0],
+        });
+        st.translate_record(platform::InputRecord {
+            event_type: platform::FOCUS_EVENT,
+            _pad: 0,
+            data: [0, 0, 0, 0],
+        });
+
+        let mut got = Vec::new();
+        while let Some(ev) = st.queue.pop_front() {
+            got.push(ev);
+        }
+        assert_eq!(
+            got,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::CONTROL)),
+                Event::Key(KeyEvent::new(KeyCode::Char('🚀'), Modifiers::NONE)),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    col: 10,
+                    row: 5,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Mouse(MouseEvent {
+                    kind: MouseEventKind::Up(MouseButton::Left),
+                    col: 10,
+                    row: 5,
+                    modifiers: Modifiers::NONE,
+                }),
+                Event::Resize(120, 40),
+                Event::FocusGained,
+                Event::FocusLost,
+            ]
+        );
+    }
+}

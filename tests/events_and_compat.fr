@@ -1,0 +1,136 @@
+use term::{
+    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
+    CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, CURSOR_BAR, CURSOR_BLOCK, CURSOR_DEFAULT,
+    CURSOR_UNDERLINE, Color, ColorChoice, ColorLevel, Event, EventParser, FOCUS_DISABLE,
+    FOCUS_ENABLE, HIDE_CURSOR, KITTY_KB_DISABLE, KITTY_KB_ENABLE, KeyCode, KeyEvent,
+    MOUSE_DISABLE, MOUSE_ENABLE, Modifiers, MouseButton, MouseEvent, MouseEventKind, RESET,
+    SHOW_CURSOR, SYNC_UPDATE_BEGIN, SYNC_UPDATE_END, Stream, Style, Stylize, disable_raw_mode,
+    hyperlink, is_raw_mode_enabled, move_down, move_left, move_right, move_to, move_to_column,
+    move_up, set_title, should_color, strip_ansi, style, visible_len,
+};
+
+#[test]
+fn backwards_compat_v011_exports() {
+    assert_eq!(RESET, "\x1b[0m");
+    assert_eq!(CLEAR_SCREEN, "\x1b[2J\x1b[H");
+    assert_eq!(CLEAR_LINE, "\x1b[2K");
+    assert_eq!(CLEAR_TO_EOL, "\x1b[K");
+    assert_eq!(HIDE_CURSOR, "\x1b[?25l");
+    assert_eq!(SHOW_CURSOR, "\x1b[?25h");
+    assert_eq!(ALT_SCREEN_ENTER, "\x1b[?1049h");
+    assert_eq!(ALT_SCREEN_LEAVE, "\x1b[?1049l");
+
+    assert_eq!(move_to(2, 4), "\x1b[4;2H");
+    assert_eq!(move_up(1), "\x1b[1A");
+    assert_eq!(move_down(2), "\x1b[2B");
+    assert_eq!(move_right(3), "\x1b[3C");
+    assert_eq!(move_left(4), "\x1b[4D");
+    assert_eq!(move_to_column(7), "\x1b[7G");
+    assert_eq!(set_title("app"), "\x1b]0;app\x07");
+
+    let link = hyperlink("https://example.com", "link");
+    assert_eq!(strip_ansi(link.as_str()), "link");
+    assert_eq!(visible_len(link.as_str()), 4);
+
+    assert!(!should_color(Stream::Stdout, ColorChoice::Never));
+    assert!(ColorLevel::TrueColor.has_truecolor());
+
+    let styled = format!("{}", style("hi").fg(Color::Green).bold());
+    assert_eq!(styled, "\x1b[1;32mhi\x1b[0m");
+    assert_eq!(format!("{}", "hi".red()), "\x1b[31mhi\x1b[0m");
+}
+
+#[test]
+fn v020_control_and_raw_exports() {
+    assert_eq!(
+        MOUSE_ENABLE,
+        "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h"
+    );
+    assert_eq!(
+        MOUSE_DISABLE,
+        "\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l"
+    );
+    assert_eq!(BRACKETED_PASTE_ENABLE, "\x1b[?2004h");
+    assert_eq!(BRACKETED_PASTE_DISABLE, "\x1b[?2004l");
+    assert_eq!(FOCUS_ENABLE, "\x1b[?1004h");
+    assert_eq!(FOCUS_DISABLE, "\x1b[?1004l");
+    assert_eq!(SYNC_UPDATE_BEGIN, "\x1b[?2026h");
+    assert_eq!(SYNC_UPDATE_END, "\x1b[?2026l");
+    assert_eq!(KITTY_KB_ENABLE, "\x1b[>1u");
+    assert_eq!(KITTY_KB_DISABLE, "\x1b[<u");
+    assert_eq!(CURSOR_DEFAULT, "\x1b[0 q");
+    assert_eq!(CURSOR_BLOCK, "\x1b[2 q");
+    assert_eq!(CURSOR_BAR, "\x1b[6 q");
+    assert_eq!(CURSOR_UNDERLINE, "\x1b[4 q");
+
+    assert!(!is_raw_mode_enabled());
+    assert!(disable_raw_mode().is_ok());
+}
+
+#[test]
+fn integration_parser_mixed_tui_session() {
+    let mut parser = EventParser::new();
+
+    // Feed a realistic mixed TUI input stream across arbitrary chunk boundaries.
+    let chunks: [&[u8]; 6] = [
+        b"\x1b[I\x1b[1;",
+        b"5C\x1b[105;5",
+        b"u\x1b[<0;25;10M\x1b[<32;26;10M\x1b[<0;26;10m",
+        b"\x1b[200~fn main() {\n",
+        b"    println!(\"hi\");\n}\x1b[20",
+        b"1~\x1b[O\x1b",
+    ];
+    let mut events = Vec::new();
+    for chunk in chunks.iter() {
+        parser.feed(chunk);
+        while let Some(ev) = parser.next_event() {
+            events.push(ev);
+        }
+    }
+    assert!(parser.has_pending_escape());
+    if let Some(ev) = parser.flush_escape() {
+        events.push(ev);
+    }
+
+    assert_eq!(
+        events,
+        vec![
+            Event::FocusGained,
+            Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::CONTROL)),
+            Event::Key(KeyEvent::new(KeyCode::Char('i'), Modifiers::CONTROL)),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                col: 24,
+                row: 9,
+                modifiers: Modifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Drag(MouseButton::Left),
+                col: 25,
+                row: 9,
+                modifiers: Modifiers::NONE,
+            }),
+            Event::Mouse(MouseEvent {
+                kind: MouseEventKind::Up(MouseButton::Left),
+                col: 25,
+                row: 9,
+                modifiers: Modifiers::NONE,
+            }),
+            Event::Paste(String::from("fn main() {\n    println!(\"hi\");\n}")),
+            Event::FocusLost,
+            Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)),
+        ]
+    );
+}
+
+#[test]
+fn integration_style_builder_and_modifiers() {
+    let s = Style::new().cyan().on_black().italic();
+    assert_eq!(s.paint("tui"), "\x1b[3;36;40mtui\x1b[0m");
+
+    let mods = Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT;
+    assert!(mods.contains(Modifiers::CONTROL));
+    assert!(mods.contains(Modifiers::ALT));
+    assert!(mods.contains(Modifiers::SHIFT));
+    assert!(!mods.contains(Modifiers::SUPER));
+}

@@ -299,11 +299,7 @@ impl Style {
 
     /// Returns the closing ANSI reset sequence (`"\x1b[0m"`), or `""` if plain.
     pub fn suffix(self) -> &'static str {
-        if self.is_plain() {
-            ""
-        } else {
-            "\x1b[0m"
-        }
+        if self.is_plain() { "" } else { "\x1b[0m" }
     }
 
     /// Paints `text` with this style unconditionally.
@@ -612,7 +608,8 @@ pub fn strip_ansi(s: &str) -> String {
         if bytes[i] == 0x1B && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if next == b'[' {
-                // CSI sequence: ESC [ <params 0x30..=0x3F>* <interm 0x20..=0x2F>* <final 0x40..=0x7E>
+                // CSI sequence: ESC [ <params 0x30..=0x3F>* <interm
+                // 0x20..=0x2F>* <final 0x40..=0x7E>
                 i += 2;
                 while i < bytes.len() && (bytes[i] < 0x40 || bytes[i] > 0x7E) {
                     i += 1;

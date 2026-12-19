@@ -1,0 +1,477 @@
+//! Cross-platform terminal raw mode with an RAII restoration guard.
+//!
+//! In raw mode, input is delivered key-by-key without line buffering, local
+//! echo, or signal translation (such as `Ctrl+C` sending `SIGINT`), making it
+//! suitable for full-screen TUIs and editors.
+//!
+//! # Example
+//!
+//! ```ignore
+//! use term::raw;
+//!
+//! fn run() -> std::io::Result<()> {
+//!     let _guard = raw::enter_raw_mode()?;
+//!     // Terminal is now in raw mode; original mode is restored on drop.
+//!     Ok(())
+//! }
+//! ```
+
+#[cfg(not(target_os = "js"))]
+use std::sync::{
+    Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::{fmt, io};
+
+/// An RAII guard returned by [`enter_raw_mode`] that restores the previous
+/// terminal mode when dropped.
+pub struct RawModeGuard {
+    _private: (),
+}
+
+impl Drop for RawModeGuard {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+    }
+}
+
+impl fmt::Debug for RawModeGuard {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        f.debug_struct("RawModeGuard").finish()
+    }
+}
+
+/// Switches the terminal into raw mode, saving the previous terminal
+/// configuration so [`disable_raw_mode`] can restore it.
+///
+/// Calling this when raw mode is already enabled is a no-op and returns
+/// `Ok(())`.
+pub fn enable_raw_mode() -> io::Result<()> {
+    platform::enable_raw_mode()
+}
+
+/// Restores the terminal configuration saved by [`enable_raw_mode`].
+///
+/// Calling this when raw mode is not enabled is a no-op and returns `Ok(())`.
+pub fn disable_raw_mode() -> io::Result<()> {
+    platform::disable_raw_mode()
+}
+
+/// Returns `true` if raw mode is currently enabled by this process.
+pub fn is_raw_mode_enabled() -> bool {
+    platform::is_raw_mode_enabled()
+}
+
+/// Enables raw mode and returns a [`RawModeGuard`] that automatically calls
+/// [`disable_raw_mode`] when dropped.
+pub fn enter_raw_mode() -> io::Result<RawModeGuard> {
+    enable_raw_mode()?;
+    Ok(RawModeGuard { _private: () })
+}
+
+#[cfg(target_os = "windows")]
+mod platform {
+    use super::{AtomicBool, Mutex, Ordering, io};
+
+    const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
+    const STD_OUTPUT_HANDLE: u32 = 0xFFFF_FFF5; // -11
+    const INVALID_HANDLE_VALUE: usize = usize::MAX;
+
+    const ENABLE_PROCESSED_INPUT: u32 = 0x0001;
+    const ENABLE_LINE_INPUT: u32 = 0x0002;
+    const ENABLE_ECHO_INPUT: u32 = 0x0004;
+    const ENABLE_WINDOW_INPUT: u32 = 0x0008;
+    const ENABLE_MOUSE_INPUT: u32 = 0x0010;
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
+    const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
+
+    extern "C" {
+        fn GetStdHandle(n: u32) -> usize;
+        fn GetConsoleMode(h: usize, mode: *mut u8) -> i32;
+        fn SetConsoleMode(h: usize, mode: u32) -> i32;
+    }
+
+    #[derive(Copy, Clone)]
+    struct SavedModes {
+        input: u32,
+        output: Option<u32>,
+    }
+
+    static SAVED: Mutex<Option<SavedModes>> = Mutex::new(None);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    fn get_mode(h: usize) -> io::Result<u32> {
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        let mut buf: [u8; 4] = [0; 4];
+        if unsafe { GetConsoleMode(h, buf.as_mut_ptr()) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(u32::from_le_bytes(buf))
+    }
+
+    fn set_mode(h: usize, mode: u32) -> io::Result<()> {
+        if h == 0 || h == INVALID_HANDLE_VALUE {
+            return Err(io::Error::from(io::ErrorKind::Unsupported));
+        }
+        if unsafe { SetConsoleMode(h, mode) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    pub fn is_raw_mode_enabled() -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+
+    pub fn enable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let orig_in = get_mode(h_in)?;
+        let raw_in = (orig_in
+            & !(ENABLE_LINE_INPUT
+                | ENABLE_ECHO_INPUT
+                | ENABLE_PROCESSED_INPUT
+                | ENABLE_QUICK_EDIT_MODE))
+            | ENABLE_WINDOW_INPUT
+            | ENABLE_MOUSE_INPUT
+            | ENABLE_EXTENDED_FLAGS;
+        set_mode(h_in, raw_in)?;
+
+        let h_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+        let orig_out = match get_mode(h_out) {
+            Ok(m) => {
+                if (m & ENABLE_VIRTUAL_TERMINAL_PROCESSING) == 0 {
+                    if set_mode(h_out, m | ENABLE_VIRTUAL_TERMINAL_PROCESSING).is_ok() {
+                        Some(m)
+                    } else {
+                        None
+                    }
+                } else {
+                    Some(m)
+                }
+            }
+            Err(_) => None,
+        };
+
+        *guard = Some(SavedModes {
+            input: orig_in,
+            output: orig_out,
+        });
+        ENABLED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn disable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let saved = match guard.take() {
+            Some(s) => s,
+            None => return Ok(()),
+        };
+        ENABLED.store(false, Ordering::Release);
+
+        let h_in = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
+        let res_in = set_mode(h_in, saved.input);
+        if let Some(orig_out) = saved.output {
+            let h_out = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
+            let _ = set_mode(h_out, orig_out);
+        }
+        res_in
+    }
+}
+
+#[cfg(target_os = "macos")]
+mod platform {
+    use super::{AtomicBool, Mutex, Ordering, io};
+
+    const STDIN_FILENO: i32 = 0;
+    const TCSANOW: i32 = 0;
+    const VMIN: usize = 16;
+    const VTIME: usize = 17;
+
+    const IGNBRK: u64 = 0x0000_0001;
+    const BRKINT: u64 = 0x0000_0002;
+    const PARMRK: u64 = 0x0000_0008;
+    const ISTRIP: u64 = 0x0000_0020;
+    const INLCR: u64 = 0x0000_0040;
+    const IGNCR: u64 = 0x0000_0080;
+    const ICRNL: u64 = 0x0000_0100;
+    const IXON: u64 = 0x0000_0200;
+
+    const OPOST: u64 = 0x0000_0001;
+
+    const CSIZE: u64 = 0x0000_0300;
+    const CS8: u64 = 0x0000_0300;
+    const PARENB: u64 = 0x0000_1000;
+
+    const ECHO: u64 = 0x0000_0008;
+    const ECHONL: u64 = 0x0000_0010;
+    const ISIG: u64 = 0x0000_0080;
+    const ICANON: u64 = 0x0000_0100;
+    const IEXTEN: u64 = 0x0000_0400;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct Termios {
+        c_iflag: u64,
+        c_oflag: u64,
+        c_cflag: u64,
+        c_lflag: u64,
+        c_cc: [u8; 20],
+        _pad: [u8; 4],
+        c_ispeed: u64,
+        c_ospeed: u64,
+    }
+
+    impl Termios {
+        fn zeroed() -> Termios {
+            Termios {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_cc: [0; 20],
+                _pad: [0; 4],
+                c_ispeed: 0,
+                c_ospeed: 0,
+            }
+        }
+    }
+
+    extern "C" {
+        fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, actions: i32, termios: *const Termios) -> i32;
+    }
+
+    static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_raw_mode_enabled() -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+
+    pub fn enable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let mut orig = Termios::zeroed();
+        if unsafe { tcgetattr(STDIN_FILENO, &mut orig as *mut Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut raw = orig;
+        raw.c_iflag &= !(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        raw.c_oflag &= !OPOST;
+        raw.c_cflag &= !(CSIZE | PARENB);
+        raw.c_cflag |= CS8;
+        raw.c_lflag &= !(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+
+        if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &raw as *const Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        *guard = Some(orig);
+        ENABLED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn disable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let orig = match guard.take() {
+            Some(t) => t,
+            None => return Ok(()),
+        };
+        ENABLED.store(false, Ordering::Release);
+
+        if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &orig as *const Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+mod platform {
+    use super::{AtomicBool, Mutex, Ordering, io};
+
+    const STDIN_FILENO: i32 = 0;
+    const TCSANOW: i32 = 0;
+    const VTIME: usize = 5;
+    const VMIN: usize = 6;
+
+    const IGNBRK: u32 = 0x0001;
+    const BRKINT: u32 = 0x0002;
+    const PARMRK: u32 = 0x0008;
+    const ISTRIP: u32 = 0x0020;
+    const INLCR: u32 = 0x0040;
+    const IGNCR: u32 = 0x0080;
+    const ICRNL: u32 = 0x0100;
+    const IXON: u32 = 0x0400;
+
+    const OPOST: u32 = 0x0001;
+
+    const CSIZE: u32 = 0x0030;
+    const CS8: u32 = 0x0030;
+    const PARENB: u32 = 0x0100;
+
+    const ISIG: u32 = 0x0001;
+    const ICANON: u32 = 0x0002;
+    const ECHO: u32 = 0x0008;
+    const ECHONL: u32 = 0x0040;
+    const IEXTEN: u32 = 0x8000;
+
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct Termios {
+        c_iflag: u32,
+        c_oflag: u32,
+        c_cflag: u32,
+        c_lflag: u32,
+        c_line: u8,
+        c_cc: [u8; 32],
+        _pad: [u8; 3],
+        c_ispeed: u32,
+        c_ospeed: u32,
+    }
+
+    impl Termios {
+        fn zeroed() -> Termios {
+            Termios {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_line: 0,
+                c_cc: [0; 32],
+                _pad: [0; 3],
+                c_ispeed: 0,
+                c_ospeed: 0,
+            }
+        }
+    }
+
+    extern "C" {
+        fn tcgetattr(fd: i32, termios: *mut Termios) -> i32;
+        fn tcsetattr(fd: i32, actions: i32, termios: *const Termios) -> i32;
+    }
+
+    static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
+    static ENABLED: AtomicBool = AtomicBool::new(false);
+
+    pub fn is_raw_mode_enabled() -> bool {
+        ENABLED.load(Ordering::Acquire)
+    }
+
+    pub fn enable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if guard.is_some() {
+            return Ok(());
+        }
+
+        let mut orig = Termios::zeroed();
+        if unsafe { tcgetattr(STDIN_FILENO, &mut orig as *mut Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        let mut raw = orig;
+        raw.c_iflag &= !(IGNBRK | BRKINT | PARMRK | ISTRIP | INLCR | IGNCR | ICRNL | IXON);
+        raw.c_oflag &= !OPOST;
+        raw.c_cflag &= !(CSIZE | PARENB);
+        raw.c_cflag |= CS8;
+        raw.c_lflag &= !(ECHO | ECHONL | ICANON | ISIG | IEXTEN);
+        raw.c_cc[VMIN] = 1;
+        raw.c_cc[VTIME] = 0;
+
+        if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &raw as *const Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+
+        *guard = Some(orig);
+        ENABLED.store(true, Ordering::Release);
+        Ok(())
+    }
+
+    pub fn disable_raw_mode() -> io::Result<()> {
+        let mut guard = match SAVED.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        let orig = match guard.take() {
+            Some(t) => t,
+            None => return Ok(()),
+        };
+        ENABLED.store(false, Ordering::Release);
+
+        if unsafe { tcsetattr(STDIN_FILENO, TCSANOW, &orig as *const Termios) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "js")]
+mod platform {
+    use super::io;
+
+    pub fn is_raw_mode_enabled() -> bool {
+        false
+    }
+
+    pub fn enable_raw_mode() -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+
+    pub fn disable_raw_mode() -> io::Result<()> {
+        Err(io::Error::from(io::ErrorKind::Unsupported))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initial_state_and_idempotent_disable() {
+        assert!(!is_raw_mode_enabled());
+        assert!(disable_raw_mode().is_ok());
+        assert!(!is_raw_mode_enabled());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_termios_layout_size() {
+        assert_eq!(std::mem::size_of::<platform::Termios>(), 72);
+    }
+
+    #[cfg(not(any(target_os = "windows", target_os = "macos", target_os = "js")))]
+    #[test]
+    fn linux_termios_layout_size() {
+        assert_eq!(std::mem::size_of::<platform::Termios>(), 60);
+    }
+}
