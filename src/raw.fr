@@ -124,11 +124,11 @@ mod platform {
         Ok(())
     }
 
-    pub fn is_raw_mode_enabled() -> bool {
+    pub(super) fn is_raw_mode_enabled() -> bool {
         ENABLED.load(Ordering::Acquire)
     }
 
-    pub fn enable_raw_mode() -> io::Result<()> {
+    pub(super) fn enable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -174,7 +174,7 @@ mod platform {
         Ok(())
     }
 
-    pub fn disable_raw_mode() -> io::Result<()> {
+    pub(super) fn disable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -261,11 +261,11 @@ mod platform {
     static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
     static ENABLED: AtomicBool = AtomicBool::new(false);
 
-    pub fn is_raw_mode_enabled() -> bool {
+    pub(super) fn is_raw_mode_enabled() -> bool {
         ENABLED.load(Ordering::Acquire)
     }
 
-    pub fn enable_raw_mode() -> io::Result<()> {
+    pub(super) fn enable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -297,7 +297,7 @@ mod platform {
         Ok(())
     }
 
-    pub fn disable_raw_mode() -> io::Result<()> {
+    pub(super) fn disable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -383,11 +383,11 @@ mod platform {
     static SAVED: Mutex<Option<Termios>> = Mutex::new(None);
     static ENABLED: AtomicBool = AtomicBool::new(false);
 
-    pub fn is_raw_mode_enabled() -> bool {
+    pub(super) fn is_raw_mode_enabled() -> bool {
         ENABLED.load(Ordering::Acquire)
     }
 
-    pub fn enable_raw_mode() -> io::Result<()> {
+    pub(super) fn enable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -419,7 +419,7 @@ mod platform {
         Ok(())
     }
 
-    pub fn disable_raw_mode() -> io::Result<()> {
+    pub(super) fn disable_raw_mode() -> io::Result<()> {
         let mut guard = match SAVED.lock() {
             Ok(g) => g,
             Err(e) => e.into_inner(),
@@ -441,15 +441,15 @@ mod platform {
 mod platform {
     use super::io;
 
-    pub fn is_raw_mode_enabled() -> bool {
+    pub(super) fn is_raw_mode_enabled() -> bool {
         false
     }
 
-    pub fn enable_raw_mode() -> io::Result<()> {
+    pub(super) fn enable_raw_mode() -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
-    pub fn disable_raw_mode() -> io::Result<()> {
+    pub(super) fn disable_raw_mode() -> io::Result<()> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }

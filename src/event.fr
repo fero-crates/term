@@ -95,32 +95,50 @@ impl BitAndAssign for Modifiers {
 /// A logical keyboard key.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum KeyCode {
+    /// Backspace key.
     Backspace,
+    /// Enter / Return key.
     Enter,
+    /// Left arrow key.
     Left,
+    /// Right arrow key.
     Right,
+    /// Up arrow key.
     Up,
+    /// Down arrow key.
     Down,
+    /// Home key.
     Home,
+    /// End key.
     End,
+    /// Page Up key.
     PageUp,
+    /// Page Down key.
     PageDown,
+    /// Tab key.
     Tab,
+    /// Shift+Tab (reverse tab) key.
     BackTab,
+    /// Delete key.
     Delete,
+    /// Insert key.
     Insert,
     /// Function key (`1..=24`).
     F(u8),
     /// A Unicode character.
     Char(char),
+    /// Escape key.
     Esc,
+    /// Null key (`Ctrl+@` / `Ctrl+Space`).
     Null,
 }
 
 /// A keyboard input event.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct KeyEvent {
+    /// The logical key that was pressed.
     pub code: KeyCode,
+    /// Modifier keys held during the key press.
     pub modifiers: Modifiers,
 }
 
@@ -134,44 +152,62 @@ impl KeyEvent {
 /// A mouse button.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MouseButton {
+    /// Primary (left) mouse button.
     Left,
+    /// Secondary (right) mouse button.
     Right,
+    /// Middle (wheel) mouse button.
     Middle,
 }
 
 /// The kind of a [`MouseEvent`].
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub enum MouseEventKind {
+    /// A mouse button was pressed.
     Down(MouseButton),
+    /// A mouse button was released.
     Up(MouseButton),
+    /// The mouse moved while a button was held down.
     Drag(MouseButton),
+    /// The mouse moved with no buttons held down.
     Moved,
+    /// Mouse wheel scrolled up.
     ScrollUp,
+    /// Mouse wheel scrolled down.
     ScrollDown,
+    /// Mouse wheel scrolled left.
     ScrollLeft,
+    /// Mouse wheel scrolled right.
     ScrollRight,
 }
 
 /// A mouse input event with 0-based terminal coordinates `(col, row)`.
 #[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct MouseEvent {
+    /// The type of mouse action.
     pub kind: MouseEventKind,
     /// 0-based column coordinate.
     pub col: u16,
     /// 0-based row coordinate.
     pub row: u16,
+    /// Modifier keys held during the mouse event.
     pub modifiers: Modifiers,
 }
 
 /// A terminal input event.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Event {
+    /// A keyboard event.
     Key(KeyEvent),
+    /// A mouse event.
     Mouse(MouseEvent),
+    /// Text received via bracketed paste.
     Paste(String),
     /// Terminal resized to `(columns, rows)`.
     Resize(u16, u16),
+    /// Terminal window gained focus.
     FocusGained,
+    /// Terminal window lost focus.
     FocusLost,
 }
 
@@ -1273,7 +1309,7 @@ mod platform {
         }
     }
 
-    pub fn poll(timeout: Duration) -> io::Result<bool> {
+    pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
         let h = stdin_handle()?;
         let mut guard = match STATE.lock() {
             Ok(g) => g,
@@ -1306,7 +1342,7 @@ mod platform {
         }
     }
 
-    pub fn read() -> io::Result<Event> {
+    pub(super) fn read() -> io::Result<Event> {
         let h = stdin_handle()?;
         let mut guard = match STATE.lock() {
             Ok(g) => g,
@@ -1526,7 +1562,7 @@ mod platform {
         }
     }
 
-    pub fn poll(timeout: Duration) -> io::Result<bool> {
+    pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
         ensure_sigwinch();
         let mut guard = match STATE.lock() {
             Ok(g) => g,
@@ -1580,7 +1616,7 @@ mod platform {
         }
     }
 
-    pub fn read() -> io::Result<Event> {
+    pub(super) fn read() -> io::Result<Event> {
         ensure_sigwinch();
         let mut guard = match STATE.lock() {
             Ok(g) => g,
@@ -1624,11 +1660,11 @@ mod platform {
 
     use super::Event;
 
-    pub fn poll(_timeout: Duration) -> io::Result<bool> {
+    pub(super) fn poll(_timeout: Duration) -> io::Result<bool> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 
-    pub fn read() -> io::Result<Event> {
+    pub(super) fn read() -> io::Result<Event> {
         Err(io::Error::from(io::ErrorKind::Unsupported))
     }
 }

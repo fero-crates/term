@@ -6,8 +6,11 @@ use std::io::{self, IsTerminal};
 /// A standard terminal stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
 pub enum Stream {
+    /// Standard input (`stdin`).
     Stdin,
+    /// Standard output (`stdout`).
     Stdout,
+    /// Standard error (`stderr`).
     Stderr,
 }
 
@@ -238,7 +241,7 @@ mod platform {
         unsafe { SetConsoleMode(h, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING) != 0 }
     }
 
-    pub fn is_stdin_terminal() -> bool {
+    pub(super) fn is_stdin_terminal() -> bool {
         let h = handle_for(Stream::Stdin);
         if h == 0 || h == INVALID_HANDLE_VALUE {
             return false;
@@ -247,7 +250,7 @@ mod platform {
         unsafe { GetConsoleMode(h, buf.as_mut_ptr()) != 0 }
     }
 
-    pub fn enable_ansi() -> bool {
+    pub(super) fn enable_ansi() -> bool {
         let out_ok = enable_handle(handle_for(Stream::Stdout));
         let err_ok = enable_handle(handle_for(Stream::Stderr));
         if out_ok || err_ok {
@@ -260,13 +263,13 @@ mod platform {
             || std::env::var("TERM").is_ok()
     }
 
-    pub fn default_truecolor() -> bool {
+    pub(super) fn default_truecolor() -> bool {
         // Modern Windows 10/11 ConHost and Windows Terminal support 24-bit SGR
         // once VT processing is enabled.
         true
     }
 
-    pub fn size_for(stream: Stream) -> Option<(u16, u16)> {
+    pub(super) fn size_for(stream: Stream) -> Option<(u16, u16)> {
         let h = handle_for(stream);
         if h == 0 || h == INVALID_HANDLE_VALUE {
             return None;
@@ -306,19 +309,19 @@ mod platform {
         fn isatty(fd: i32) -> i32;
     }
 
-    pub fn is_stdin_terminal() -> bool {
+    pub(super) fn is_stdin_terminal() -> bool {
         unsafe { isatty(0) != 0 }
     }
 
-    pub fn enable_ansi() -> bool {
+    pub(super) fn enable_ansi() -> bool {
         true
     }
 
-    pub fn default_truecolor() -> bool {
+    pub(super) fn default_truecolor() -> bool {
         false
     }
 
-    pub fn size_for(stream: Stream) -> Option<(u16, u16)> {
+    pub(super) fn size_for(stream: Stream) -> Option<(u16, u16)> {
         let fd = match stream {
             Stream::Stdin => 0,
             Stream::Stdout => 1,
@@ -344,19 +347,19 @@ mod platform {
 mod platform {
     use super::Stream;
 
-    pub fn is_stdin_terminal() -> bool {
+    pub(super) fn is_stdin_terminal() -> bool {
         false
     }
 
-    pub fn enable_ansi() -> bool {
+    pub(super) fn enable_ansi() -> bool {
         false
     }
 
-    pub fn default_truecolor() -> bool {
+    pub(super) fn default_truecolor() -> bool {
         false
     }
 
-    pub fn size_for(_stream: Stream) -> Option<(u16, u16)> {
+    pub(super) fn size_for(_stream: Stream) -> Option<(u16, u16)> {
         None
     }
 }

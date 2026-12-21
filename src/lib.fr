@@ -33,6 +33,8 @@
 //! }
 //! ```
 
+#![deny(missing_docs)]
+
 pub mod control;
 pub mod detect;
 pub mod event;
