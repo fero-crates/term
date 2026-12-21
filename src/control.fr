@@ -28,6 +28,9 @@ pub const ALT_SCREEN_LEAVE: &'static str = "\x1b[?1049l";
 
 /// Enables X10/button-event/any-event mouse tracking with SGR extended
 /// coordinates (`1000`, `1002`, `1003`, `1006`).
+///
+/// For cross-platform TUIs that use [`crate::event::read`], prefer
+/// [`input_modes_enable`] so Windows stays on native Win32 console records.
 pub const MOUSE_ENABLE: &'static str = "\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h";
 
 /// Disables mouse tracking enabled by [`MOUSE_ENABLE`].
@@ -54,6 +57,9 @@ pub const SYNC_UPDATE_END: &'static str = "\x1b[?2026l";
 
 /// Pushes disambiguate-escape-codes mode (`1`) onto the Kitty keyboard protocol
 /// stack.
+///
+/// For cross-platform TUIs that use [`crate::event::read`], prefer
+/// [`input_modes_enable`] so Windows stays on native Win32 console records.
 pub const KITTY_KB_ENABLE: &'static str = "\x1b[>1u";
 
 /// Pops the top entry from the Kitty keyboard protocol stack.
@@ -70,6 +76,39 @@ pub const CURSOR_UNDERLINE: &'static str = "\x1b[4 q";
 
 /// Sets the cursor shape to a steady vertical bar (`DECSCUSR 6`).
 pub const CURSOR_BAR: &'static str = "\x1b[6 q";
+
+/// Returns the platform-appropriate ANSI sequence to enable enhanced TUI input
+/// reporting (bracketed paste, mouse, focus, and Kitty keyboard disambiguation).
+///
+/// On Unix/macOS this emits `BRACKETED_PASTE_ENABLE`, `MOUSE_ENABLE`,
+/// `FOCUS_ENABLE`, and `KITTY_KB_ENABLE`. On Windows, [`crate::raw::enter_raw_mode`]
+/// and [`crate::event::read`] already receive native Win32 keyboard, mouse,
+/// focus, and resize records directly, so this returns `""`.
+#[cfg(target_os = "windows")]
+pub const fn input_modes_enable() -> &'static str {
+    ""
+}
+
+/// Returns the platform-appropriate ANSI sequence to enable enhanced TUI input
+/// reporting (bracketed paste, mouse, focus, and Kitty keyboard disambiguation).
+#[cfg(not(target_os = "windows"))]
+pub const fn input_modes_enable() -> &'static str {
+    "\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[>1u"
+}
+
+/// Returns the platform-appropriate ANSI sequence paired with
+/// [`input_modes_enable`] to restore default terminal input reporting on exit.
+#[cfg(target_os = "windows")]
+pub const fn input_modes_disable() -> &'static str {
+    ""
+}
+
+/// Returns the platform-appropriate ANSI sequence paired with
+/// [`input_modes_enable`] to restore default terminal input reporting on exit.
+#[cfg(not(target_os = "windows"))]
+pub const fn input_modes_disable() -> &'static str {
+    "\x1b[<u\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l"
+}
 
 /// Moves the cursor to 1-based `(col, row)`.
 pub fn move_to(col: u16, row: u16) -> String {
@@ -161,5 +200,19 @@ mod tests {
         assert_eq!(CURSOR_BLOCK, "\x1b[2 q");
         assert_eq!(CURSOR_UNDERLINE, "\x1b[4 q");
         assert_eq!(CURSOR_BAR, "\x1b[6 q");
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_input_modes_are_empty() {
+        assert_eq!(input_modes_enable(), "");
+        assert_eq!(input_modes_disable(), "");
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    #[test]
+    fn unix_input_modes_enable_kitty_and_mouse() {
+        assert!(input_modes_enable().contains(KITTY_KB_ENABLE));
+        assert!(input_modes_disable().contains(KITTY_KB_DISABLE));
     }
 }

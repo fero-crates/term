@@ -295,6 +295,13 @@ impl EventParser {
         }
     }
 
+    /// Returns `true` if the parser is currently inside a multi-byte sequence
+    /// (escape, CSI, SS3, UTF-8, or bracketed paste).
+    #[cfg(target_os = "windows")]
+    pub(crate) fn is_in_sequence(&self) -> bool {
+        self.state != ParserState::Ground
+    }
+
     #[cfg(not(any(target_os = "windows", target_os = "js")))]
     pub(crate) fn push_event(&mut self, ev: Event) {
         self.events.push_back(ev);
@@ -843,7 +850,9 @@ mod platform {
         time::{Duration, Instant},
     };
 
-    use super::{Event, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind};
+    use super::{
+        Event, EventParser, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
+    };
 
     const STD_INPUT_HANDLE: u32 = 0xFFFF_FFF6; // -10
     const INVALID_HANDLE_VALUE: usize = usize::MAX;
@@ -901,6 +910,7 @@ mod platform {
         pub(super) queue: VecDeque<Event>,
         pub(super) prev_buttons: u32,
         pub(super) pending_surrogate: Option<u16>,
+        pub(super) vt_parser: EventParser,
     }
 
     impl WinState {
@@ -909,6 +919,19 @@ mod platform {
                 queue: VecDeque::new(),
                 prev_buttons: 0,
                 pending_surrogate: None,
+                vt_parser: EventParser::new(),
+            }
+        }
+
+        pub(super) fn flush_vt_escape(&mut self) {
+            if let Some(ev) = self.vt_parser.flush_escape() {
+                self.queue.push_back(ev);
+            }
+        }
+
+        fn drain_vt_events(&mut self) {
+            while let Some(ev) = self.vt_parser.next_event() {
+                self.queue.push_back(ev);
             }
         }
 
@@ -954,6 +977,26 @@ mod platform {
                 && u_char != 0;
             if is_altgr {
                 mods = mods.difference(Modifiers::CONTROL | Modifiers::ALT);
+            }
+
+            // ConPTY / Windows Terminal injects VT escape sequences (e.g.
+            // Kitty CSI u `\x1b[27u` / `\x1b[113;5u`, bracketed paste
+            // `\x1b[200~...\x1b[201~`, SGR mouse, focus) as synthetic key
+            // records with `vk == 0` starting with `u_char == 0x1B`.
+            if vk == 0 && (self.vt_parser.is_in_sequence() || u_char == 0x1B) {
+                self.pending_surrogate = None;
+                if u_char != 0 {
+                    if let Some(ch) = char::from_u32(u_char as u32) {
+                        let mut utf8 = [0u8; 4];
+                        let encoded = ch.encode_utf8(&mut utf8);
+                        self.vt_parser.feed(encoded.as_bytes());
+                        self.drain_vt_events();
+                    }
+                }
+                return;
+            }
+            if self.vt_parser.has_pending_escape() {
+                self.flush_vt_escape();
             }
 
             // UTF-16 surrogate pair handling.
@@ -1213,6 +1256,7 @@ mod platform {
             state.translate_record(buf[i]);
             i += 1;
         }
+        state.flush_vt_escape();
         Ok(())
     }
 
@@ -1287,6 +1331,7 @@ mod platform {
                 state.translate_record(buf[i]);
                 i += 1;
             }
+            state.flush_vt_escape();
         }
     }
 }
@@ -2090,6 +2135,36 @@ mod tests {
                 Event::Resize(120, 40),
                 Event::FocusGained,
                 Event::FocusLost,
+            ]
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_conpty_vt_sequence_fallback() {
+        let mut st = platform::WinState::new();
+        // Simulate ConPTY injecting Kitty CSI u Esc (`\x1b[27u`), Ctrl+Q
+        // (`\x1b[113;5u`), and bracketed paste (`\x1b[200~hi\x1b[201~`) as
+        // `vk == 0` synthetic KEY_EVENT records.
+        for &b in b"\x1b[27u\x1b[113;5u\x1b[200~hi\x1b[201~".iter() {
+            st.translate_record(platform::InputRecord {
+                event_type: platform::KEY_EVENT,
+                _pad: 0,
+                data: [1, 1, (b as u32) << 16, 0],
+            });
+        }
+        st.flush_vt_escape();
+
+        let mut got = Vec::new();
+        while let Some(ev) = st.queue.pop_front() {
+            got.push(ev);
+        }
+        assert_eq!(
+            got,
+            vec![
+                Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)),
+                Event::Key(KeyEvent::new(KeyCode::Char('q'), Modifiers::CONTROL)),
+                Event::Paste(String::from("hi")),
             ]
         );
     }

@@ -44,7 +44,8 @@ pub use control::{
     CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, CURSOR_BAR, CURSOR_BLOCK, CURSOR_DEFAULT,
     CURSOR_UNDERLINE, FOCUS_DISABLE, FOCUS_ENABLE, HIDE_CURSOR, KITTY_KB_DISABLE, KITTY_KB_ENABLE,
     MOUSE_DISABLE, MOUSE_ENABLE, RESET, SHOW_CURSOR, SYNC_UPDATE_BEGIN, SYNC_UPDATE_END, hyperlink,
-    move_down, move_left, move_right, move_to, move_to_column, move_up, set_title,
+    input_modes_disable, input_modes_enable, move_down, move_left, move_right, move_to,
+    move_to_column, move_up, set_title,
 };
 pub use detect::{
     ColorChoice, ColorLevel, Stream, color_level, enable_ansi, is_terminal, should_color, size,

@@ -84,6 +84,7 @@ mod platform {
     const ENABLE_MOUSE_INPUT: u32 = 0x0010;
     const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
     const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+    const ENABLE_VIRTUAL_TERMINAL_INPUT: u32 = 0x0200;
 
     const ENABLE_VIRTUAL_TERMINAL_PROCESSING: u32 = 0x0004;
 
@@ -142,7 +143,8 @@ mod platform {
             & !(ENABLE_LINE_INPUT
                 | ENABLE_ECHO_INPUT
                 | ENABLE_PROCESSED_INPUT
-                | ENABLE_QUICK_EDIT_MODE))
+                | ENABLE_QUICK_EDIT_MODE
+                | ENABLE_VIRTUAL_TERMINAL_INPUT))
             | ENABLE_WINDOW_INPUT
             | ENABLE_MOUSE_INPUT
             | ENABLE_EXTENDED_FLAGS;
