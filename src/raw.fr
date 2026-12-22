@@ -179,9 +179,8 @@ mod platform {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        let saved = match guard.take() {
-            Some(s) => s,
-            None => return Ok(()),
+        let Some(saved) = guard.take() else {
+            return Ok(());
         };
         ENABLED.store(false, Ordering::Release);
 
