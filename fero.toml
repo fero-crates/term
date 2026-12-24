@@ -1,6 +1,6 @@
 [package]
 name = "term"
-version = "0.2.3"
+version = "0.3.0"
 description = "Cross-platform terminal colors, styling, TTY detection, ANSI control, raw mode, and input events"
 license = "MIT"
 repository = "https://github.com/fero-crates/term"

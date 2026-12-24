@@ -3,25 +3,28 @@
 //!
 //! # Quick Start
 //!
-//! ```ignore
-//! use term::{Color, Stream, Style, Stylize};
+//! ```
+//! use term::{Color, Stream, Style, Stylize, detect};
 //!
-//! let use_color = term::supports_color(Stream::Stderr);
-//! let err = Style::new().red().bold();
-//! eprintln!("{} something went wrong", err.paint_if(use_color, "error:"));
+//! let use_color = detect::supports_color(Stream::Stderr);
+//! let err = Style::new().fg(Color::Red).bold();
+//! let rendered = err.paint_if(use_color, "error:");
+//! assert!(rendered.contains("error:"));
 //!
 //! // Or with the Stylize trait:
-//! println!("{}", "ok".green().bold().for_stream(Stream::Stdout));
+//! let ok = format!("{}", "ok".green().bold().when(true));
+//! assert_eq!(Style::strip_ansi(&ok), "ok");
 //! ```
 //!
 //! # Raw Mode and Input Events
 //!
-//! ```ignore
+//! ```fero,no_run
 //! use std::time::Duration;
-//! use term::{event, raw, Event, KeyCode};
 //!
-//! fn run() -> std::io::Result<()> {
-//!     let _raw = raw::enter_raw_mode()?;
+//! use term::{Event, KeyCode, RawModeGuard, event};
+//!
+//! fn main() -> std::io::Result<()> {
+//!     let _raw = RawModeGuard::enter()?;
 //!     if event::poll(Duration::from_millis(250))? {
 //!         if let Event::Key(key) = event::read()? {
 //!             if key.code == KeyCode::Esc {
@@ -41,23 +44,12 @@ pub mod event;
 pub mod raw;
 pub mod style;
 
-pub use control::{
-    ALT_SCREEN_ENTER, ALT_SCREEN_LEAVE, BRACKETED_PASTE_DISABLE, BRACKETED_PASTE_ENABLE,
-    CLEAR_LINE, CLEAR_SCREEN, CLEAR_TO_EOL, CURSOR_BAR, CURSOR_BLOCK, CURSOR_DEFAULT,
-    CURSOR_UNDERLINE, FOCUS_DISABLE, FOCUS_ENABLE, HIDE_CURSOR, KITTY_KB_DISABLE, KITTY_KB_ENABLE,
-    MOUSE_DISABLE, MOUSE_ENABLE, RESET, SHOW_CURSOR, SYNC_UPDATE_BEGIN, SYNC_UPDATE_END, hyperlink,
-    input_modes_disable, input_modes_enable, move_down, move_left, move_right, move_to,
-    move_to_column, move_up, set_title,
-};
-pub use detect::{
-    ColorChoice, ColorLevel, Stream, color_level, enable_ansi, is_terminal, should_color, size,
-    size_for, supports_color,
-};
+pub use detect::{ColorChoice, ColorLevel, Stream};
 pub use event::{
     Event, EventParser, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
-pub use raw::{RawModeGuard, disable_raw_mode, enable_raw_mode, enter_raw_mode, is_raw_mode_enabled};
-pub use style::{Color, Style, Styled, Stylize, strip_ansi, visible_len};
+pub use raw::RawModeGuard;
+pub use style::{Color, Style, Styled, Stylize};
 
 /// Wraps a displayable value for inline styling.
 pub fn style<T>(value: T) -> Styled<T> {

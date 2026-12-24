@@ -393,6 +393,18 @@ impl Style {
             enabled: true,
         }
     }
+
+    /// Removes ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences
+    /// from `s`.
+    pub fn strip_ansi(s: &str) -> String {
+        strip_ansi(s)
+    }
+
+    /// Returns the number of Unicode scalar values in `s` after stripping ANSI
+    /// escape sequences.
+    pub fn visible_len(s: &str) -> usize {
+        visible_len(s)
+    }
 }
 
 /// A value paired with a [`Style`] and an `enabled` toggle, formatting with

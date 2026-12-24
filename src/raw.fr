@@ -6,11 +6,11 @@
 //!
 //! # Example
 //!
-//! ```ignore
-//! use term::raw;
+//! ```fero,no_run
+//! use term::RawModeGuard;
 //!
-//! fn run() -> std::io::Result<()> {
-//!     let _guard = raw::enter_raw_mode()?;
+//! fn main() -> std::io::Result<()> {
+//!     let _guard = RawModeGuard::enter()?;
 //!     // Terminal is now in raw mode; original mode is restored on drop.
 //!     Ok(())
 //! }
@@ -23,10 +23,40 @@ use std::sync::{
 };
 use std::{fmt, io};
 
-/// An RAII guard returned by [`enter_raw_mode`] that restores the previous
-/// terminal mode when dropped.
+/// An RAII guard returned by [`RawModeGuard::enter`] (or [`enter_raw_mode`])
+/// that restores the previous terminal mode when dropped.
 pub struct RawModeGuard {
     _private: (),
+}
+
+impl RawModeGuard {
+    /// Enables raw mode and returns a [`RawModeGuard`] that automatically
+    /// restores the previous terminal mode when dropped.
+    pub fn enter() -> io::Result<RawModeGuard> {
+        enter_raw_mode()
+    }
+
+    /// Switches the terminal into raw mode, saving the previous terminal
+    /// configuration so [`RawModeGuard::disable`] can restore it.
+    ///
+    /// Calling this when raw mode is already enabled is a no-op and returns
+    /// `Ok(())`.
+    pub fn enable() -> io::Result<()> {
+        enable_raw_mode()
+    }
+
+    /// Restores the terminal configuration saved by [`RawModeGuard::enable`].
+    ///
+    /// Calling this when raw mode is not enabled is a no-op and returns
+    /// `Ok(())`.
+    pub fn disable() -> io::Result<()> {
+        disable_raw_mode()
+    }
+
+    /// Returns `true` if raw mode is currently enabled by this process.
+    pub fn is_enabled() -> bool {
+        is_raw_mode_enabled()
+    }
 }
 
 impl Drop for RawModeGuard {
@@ -301,9 +331,8 @@ mod platform {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        let orig = match guard.take() {
-            Some(t) => t,
-            None => return Ok(()),
+        let Some(orig) = guard.take() else {
+            return Ok(());
         };
         ENABLED.store(false, Ordering::Release);
 
@@ -423,9 +452,8 @@ mod platform {
             Ok(g) => g,
             Err(e) => e.into_inner(),
         };
-        let orig = match guard.take() {
-            Some(t) => t,
-            None => return Ok(()),
+        let Some(orig) = guard.take() else {
+            return Ok(());
         };
         ENABLED.store(false, Ordering::Release);
 
