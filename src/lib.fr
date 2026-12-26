@@ -44,14 +44,9 @@ pub mod event;
 pub mod raw;
 pub mod style;
 
-pub use detect::{ColorChoice, ColorLevel, Stream};
+pub use detect::{ColorChoice, ColorLevel, ParseColorChoiceError, Stream};
 pub use event::{
     Event, EventParser, KeyCode, KeyEvent, Modifiers, MouseButton, MouseEvent, MouseEventKind,
 };
 pub use raw::RawModeGuard;
 pub use style::{Color, Style, Styled, Stylize};
-
-/// Wraps a displayable value for inline styling.
-pub fn style<T>(value: T) -> Styled<T> {
-    Styled::new(value)
-}

@@ -365,6 +365,15 @@ impl Style {
     }
 
     /// Paints `text` with this style unconditionally.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use term::Style;
+    ///
+    /// let styled = Style::new().red().bold().paint("error");
+    /// assert_eq!(styled, "\x1b[1;31merror\x1b[0m");
+    /// ```
     pub fn paint(self, text: &str) -> String {
         if self.is_plain() {
             return text.to_string();
@@ -396,12 +405,30 @@ impl Style {
 
     /// Removes ANSI CSI (`\x1b[...`) and OSC (`\x1b]...`) escape sequences
     /// from `s`.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use term::Style;
+    ///
+    /// let painted = Style::new().green().paint("ready");
+    /// assert_eq!(Style::strip_ansi(&painted), "ready");
+    /// ```
     pub fn strip_ansi(s: &str) -> String {
         strip_ansi(s)
     }
 
     /// Returns the number of Unicode scalar values in `s` after stripping ANSI
     /// escape sequences.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use term::Style;
+    ///
+    /// let painted = Style::new().cyan().bold().paint("hello");
+    /// assert_eq!(Style::visible_len(&painted), 5);
+    /// ```
     pub fn visible_len(s: &str) -> usize {
         visible_len(s)
     }
@@ -585,6 +612,16 @@ impl<T> Styled<T> {
         self.style = self.style.on_white();
         self
     }
+    /// Sets the background color to an 8-bit ANSI 256-color index.
+    pub fn on_ansi256(mut self, n: u8) -> Styled<T> {
+        self.style = self.style.on_ansi256(n);
+        self
+    }
+    /// Sets the background color to a 24-bit RGB truecolor value.
+    pub fn on_rgb(mut self, r: u8, g: u8, b: u8) -> Styled<T> {
+        self.style = self.style.on_rgb(r, g, b);
+        self
+    }
     /// Enables the bold text attribute.
     pub fn bold(mut self) -> Styled<T> {
         self.style = self.style.bold();
@@ -605,9 +642,19 @@ impl<T> Styled<T> {
         self.style = self.style.underline();
         self
     }
+    /// Enables the blink text attribute.
+    pub fn blink(mut self) -> Styled<T> {
+        self.style = self.style.blink();
+        self
+    }
     /// Enables the reverse-video text attribute.
     pub fn reverse(mut self) -> Styled<T> {
         self.style = self.style.reverse();
+        self
+    }
+    /// Enables the hidden / invisible text attribute.
+    pub fn hidden(mut self) -> Styled<T> {
+        self.style = self.style.hidden();
         self
     }
     /// Enables the strikethrough text attribute.
@@ -630,6 +677,15 @@ impl<T: fmt::Display> fmt::Display for Styled<T> {
 }
 
 /// Extension methods for styling strings directly.
+///
+/// # Example
+///
+/// ```
+/// use term::Stylize;
+///
+/// let msg = format!("{}", "ok".green().on_black().bold());
+/// assert_eq!(msg, "\x1b[1;32;40mok\x1b[0m");
+/// ```
 pub trait Stylize: Sized {
     /// Wraps `self` in a [`Styled`] with an empty style.
     fn styled(self) -> Styled<Self> {
@@ -707,6 +763,54 @@ pub trait Stylize: Sized {
     fn bright_white(self) -> Styled<Self> {
         Styled::new(self).bright_white()
     }
+    /// Sets the foreground color to an 8-bit ANSI 256-color index.
+    fn ansi256(self, n: u8) -> Styled<Self> {
+        Styled::new(self).ansi256(n)
+    }
+    /// Sets the foreground color to a 24-bit RGB truecolor value.
+    fn rgb(self, r: u8, g: u8, b: u8) -> Styled<Self> {
+        Styled::new(self).rgb(r, g, b)
+    }
+    /// Sets the background color to black.
+    fn on_black(self) -> Styled<Self> {
+        Styled::new(self).on_black()
+    }
+    /// Sets the background color to red.
+    fn on_red(self) -> Styled<Self> {
+        Styled::new(self).on_red()
+    }
+    /// Sets the background color to green.
+    fn on_green(self) -> Styled<Self> {
+        Styled::new(self).on_green()
+    }
+    /// Sets the background color to yellow.
+    fn on_yellow(self) -> Styled<Self> {
+        Styled::new(self).on_yellow()
+    }
+    /// Sets the background color to blue.
+    fn on_blue(self) -> Styled<Self> {
+        Styled::new(self).on_blue()
+    }
+    /// Sets the background color to magenta.
+    fn on_magenta(self) -> Styled<Self> {
+        Styled::new(self).on_magenta()
+    }
+    /// Sets the background color to cyan.
+    fn on_cyan(self) -> Styled<Self> {
+        Styled::new(self).on_cyan()
+    }
+    /// Sets the background color to white.
+    fn on_white(self) -> Styled<Self> {
+        Styled::new(self).on_white()
+    }
+    /// Sets the background color to an 8-bit ANSI 256-color index.
+    fn on_ansi256(self, n: u8) -> Styled<Self> {
+        Styled::new(self).on_ansi256(n)
+    }
+    /// Sets the background color to a 24-bit RGB truecolor value.
+    fn on_rgb(self, r: u8, g: u8, b: u8) -> Styled<Self> {
+        Styled::new(self).on_rgb(r, g, b)
+    }
     /// Enables the bold text attribute.
     fn bold(self) -> Styled<Self> {
         Styled::new(self).bold()
@@ -723,9 +827,17 @@ pub trait Stylize: Sized {
     fn underline(self) -> Styled<Self> {
         Styled::new(self).underline()
     }
+    /// Enables the blink text attribute.
+    fn blink(self) -> Styled<Self> {
+        Styled::new(self).blink()
+    }
     /// Enables the reverse-video text attribute.
     fn reverse(self) -> Styled<Self> {
         Styled::new(self).reverse()
+    }
+    /// Enables the hidden / invisible text attribute.
+    fn hidden(self) -> Styled<Self> {
+        Styled::new(self).hidden()
     }
     /// Enables the strikethrough text attribute.
     fn strikethrough(self) -> Styled<Self> {
@@ -836,6 +948,18 @@ mod tests {
     fn stylize_trait_and_when() {
         assert_eq!(format!("{}", "ok".green().bold()), "\x1b[1;32mok\x1b[0m");
         assert_eq!(format!("{}", "ok".green().bold().when(false)), "ok");
+        assert_eq!(
+            format!("{}", "hi".rgb(1, 2, 3).on_ansi256(235).blink()),
+            "\x1b[5;38;2;1;2;3;48;5;235mhi\x1b[0m"
+        );
+        assert_eq!(
+            format!("{}", "secret".ansi256(42).on_rgb(10, 20, 30).hidden()),
+            "\x1b[8;38;5;42;48;2;10;20;30msecret\x1b[0m"
+        );
+        assert_eq!(
+            format!("{}", "bg".on_blue().underline()),
+            "\x1b[4;44mbg\x1b[0m"
+        );
     }
 
     #[test]

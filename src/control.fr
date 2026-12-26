@@ -80,37 +80,44 @@ pub const CURSOR_BAR: &'static str = "\x1b[6 q";
 /// Returns the platform-appropriate ANSI sequence to enable enhanced TUI input
 /// reporting (bracketed paste, mouse, focus, and Kitty keyboard disambiguation).
 ///
-/// On Unix/macOS this emits `BRACKETED_PASTE_ENABLE`, `MOUSE_ENABLE`,
-/// `FOCUS_ENABLE`, and `KITTY_KB_ENABLE`. On Windows, [`crate::raw::enter_raw_mode`]
-/// and [`crate::event::read`] already receive native Win32 keyboard, mouse,
-/// focus, and resize records directly, so this returns `""`.
-#[cfg(target_os = "windows")]
+/// On Linux/macOS this emits `BRACKETED_PASTE_ENABLE`, `MOUSE_ENABLE`,
+/// `FOCUS_ENABLE`, and `KITTY_KB_ENABLE`. On Windows (where
+/// [`crate::raw::enter_raw_mode`] and [`crate::event::read`] already receive
+/// native Win32 keyboard, mouse, focus, and resize records directly) and other
+/// non-Unix targets (such as `js-wasm32`), this returns `""`.
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn input_modes_enable() -> &'static str {
     ""
 }
 
 /// Returns the platform-appropriate ANSI sequence to enable enhanced TUI input
 /// reporting (bracketed paste, mouse, focus, and Kitty keyboard disambiguation).
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const fn input_modes_enable() -> &'static str {
     "\x1b[?2004h\x1b[?1000h\x1b[?1002h\x1b[?1003h\x1b[?1006h\x1b[?1004h\x1b[>1u"
 }
 
 /// Returns the platform-appropriate ANSI sequence paired with
 /// [`input_modes_enable`] to restore default terminal input reporting on exit.
-#[cfg(target_os = "windows")]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const fn input_modes_disable() -> &'static str {
     ""
 }
 
 /// Returns the platform-appropriate ANSI sequence paired with
 /// [`input_modes_enable`] to restore default terminal input reporting on exit.
-#[cfg(not(target_os = "windows"))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub const fn input_modes_disable() -> &'static str {
     "\x1b[<u\x1b[?1004l\x1b[?1006l\x1b[?1003l\x1b[?1002l\x1b[?1000l\x1b[?2004l"
 }
 
 /// Moves the cursor to 1-based `(col, row)`.
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(term::control::move_to(5, 3), "\x1b[3;5H");
+/// ```
 pub fn move_to(col: u16, row: u16) -> String {
     format!("\x1b[{};{}H", row, col)
 }
@@ -153,11 +160,26 @@ pub fn move_to_column(col: u16) -> String {
 }
 
 /// Sets the terminal window title via OSC 0.
+///
+/// # Example
+///
+/// ```
+/// assert_eq!(term::control::set_title("fero"), "\x1b]0;fero\x07");
+/// ```
 pub fn set_title(title: &str) -> String {
     format!("\x1b]0;{}\x07", title)
 }
 
 /// Formats a clickable terminal hyperlink using OSC 8.
+///
+/// # Example
+///
+/// ```
+/// use term::{Style, control};
+///
+/// let link = control::hyperlink("https://fero-lang.github.io/", "Fero");
+/// assert_eq!(Style::strip_ansi(&link), "Fero");
+/// ```
 pub fn hyperlink(url: &str, text: &str) -> String {
     format!("\x1b]8;;{}\x1b\\{}\x1b]8;;\x1b\\", url, text)
 }
@@ -202,14 +224,14 @@ mod tests {
         assert_eq!(CURSOR_BAR, "\x1b[6 q");
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     #[test]
-    fn windows_input_modes_are_empty() {
+    fn non_unix_input_modes_are_empty() {
         assert_eq!(input_modes_enable(), "");
         assert_eq!(input_modes_disable(), "");
     }
 
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     #[test]
     fn unix_input_modes_enable_kitty_and_mouse() {
         assert!(input_modes_enable().contains(KITTY_KB_ENABLE));

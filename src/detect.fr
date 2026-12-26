@@ -1,7 +1,11 @@
 //! Terminal detection, color capability probing, Windows VT enabling, and
 //! window size queries.
 
-use std::io::{self, IsTerminal};
+use std::{
+    fmt,
+    io::{self, IsTerminal},
+    str::FromStr,
+};
 
 /// A standard terminal stream.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -13,6 +17,24 @@ pub enum Stream {
     /// Standard error (`stderr`).
     Stderr,
 }
+
+/// Error returned when parsing a [`ColorChoice`] from a string fails.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParseColorChoiceError {
+    input: String,
+}
+
+impl fmt::Display for ParseColorChoiceError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(
+            f,
+            "invalid color choice '{}': expected 'auto', 'always', or 'never'",
+            self.input
+        )
+    }
+}
+
+impl std::error::Error for ParseColorChoiceError {}
 
 /// User-level preference for emitting ANSI colors (commonly bound to
 /// `--color`).
@@ -27,18 +49,42 @@ pub enum ColorChoice {
     Never,
 }
 
+impl Default for ColorChoice {
+    fn default() -> ColorChoice {
+        ColorChoice::Auto
+    }
+}
+
 impl ColorChoice {
     /// Parses `"auto"`, `"always"`, or `"never"` (case-insensitive).
-    pub fn parse(s: &str) -> Result<ColorChoice, String> {
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use term::ColorChoice;
+    ///
+    /// assert_eq!(ColorChoice::parse("auto").unwrap(), ColorChoice::Auto);
+    /// assert_eq!(ColorChoice::parse("ALWAYS").unwrap(), ColorChoice::Always);
+    /// assert_eq!("never".parse::<ColorChoice>().unwrap(), ColorChoice::Never);
+    /// assert!(ColorChoice::parse("invalid").is_err());
+    /// ```
+    pub fn parse(s: &str) -> Result<ColorChoice, ParseColorChoiceError> {
         match s.to_ascii_lowercase().as_str() {
             "auto" => Ok(ColorChoice::Auto),
             "always" => Ok(ColorChoice::Always),
             "never" => Ok(ColorChoice::Never),
-            _ => Err(format!(
-                "invalid color choice '{}': expected 'auto', 'always', or 'never'",
-                s
-            )),
+            _ => Err(ParseColorChoiceError {
+                input: s.to_string(),
+            }),
         }
+    }
+}
+
+impl FromStr for ColorChoice {
+    type Err = ParseColorChoiceError;
+
+    fn from_str(s: &str) -> Result<ColorChoice, ParseColorChoiceError> {
+        ColorChoice::parse(s)
     }
 }
 
@@ -135,6 +181,15 @@ pub fn supports_color(stream: Stream) -> bool {
 
 /// Evaluates whether ANSI colors should be emitted on `stream` given a user
 /// `ColorChoice`.
+///
+/// # Example
+///
+/// ```
+/// use term::{ColorChoice, Stream, detect};
+///
+/// assert!(detect::should_color(Stream::Stdout, ColorChoice::Always));
+/// assert!(!detect::should_color(Stream::Stdout, ColorChoice::Never));
+/// ```
 pub fn should_color(stream: Stream, choice: ColorChoice) -> bool {
     match choice {
         ColorChoice::Never => false,
@@ -280,13 +335,13 @@ mod platform {
         if unsafe { GetConsoleScreenBufferInfo(h, info.as_mut_ptr()) } == 0 {
             return None;
         }
-        let left = i16::from_le_bytes([info[10], info[11]]);
-        let top = i16::from_le_bytes([info[12], info[13]]);
-        let right = i16::from_le_bytes([info[14], info[15]]);
-        let bottom = i16::from_le_bytes([info[16], info[17]]);
+        let left = i16::from_le_bytes([info[10], info[11]]) as i32;
+        let top = i16::from_le_bytes([info[12], info[13]]) as i32;
+        let right = i16::from_le_bytes([info[14], info[15]]) as i32;
+        let bottom = i16::from_le_bytes([info[16], info[17]]) as i32;
         let cols = right - left + 1;
         let rows = bottom - top + 1;
-        if cols > 0 && rows > 0 {
+        if cols > 0 && cols <= u16::MAX as i32 && rows > 0 && rows <= u16::MAX as i32 {
             Some((cols as u16, rows as u16))
         } else {
             None
@@ -370,10 +425,14 @@ mod tests {
 
     #[test]
     fn parse_color_choice() {
+        assert_eq!(ColorChoice::default(), ColorChoice::Auto);
         assert_eq!(ColorChoice::parse("auto").unwrap(), ColorChoice::Auto);
         assert_eq!(ColorChoice::parse("ALWAYS").unwrap(), ColorChoice::Always);
         assert_eq!(ColorChoice::parse("Never").unwrap(), ColorChoice::Never);
-        assert!(ColorChoice::parse("bogus").is_err());
+        assert_eq!("always".parse::<ColorChoice>().unwrap(), ColorChoice::Always);
+        let err = ColorChoice::parse("bogus").unwrap_err();
+        assert!(err.to_string().contains("bogus"));
+        assert!(err.to_string().contains("auto"));
     }
 
     #[test]

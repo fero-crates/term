@@ -248,6 +248,19 @@ enum ParserState {
 /// modifier parameters, the Kitty keyboard protocol (`CSI u`), SGR extended
 /// mouse reporting (`\x1b[<...M/m`), focus in/out (`\x1b[I` / `\x1b[O`), and
 /// bracketed paste (`\x1b[200~...\x1b[201~`).
+///
+/// # Example
+///
+/// ```
+/// use term::{Event, EventParser, KeyCode, KeyEvent, Modifiers};
+///
+/// let mut parser = EventParser::new();
+/// parser.feed(b"\x1b[1;5C");
+/// assert_eq!(
+///     parser.next_event(),
+///     Some(Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::CONTROL)))
+/// );
+/// ```
 pub struct EventParser {
     state: ParserState,
     events: VecDeque<Event>,
@@ -322,6 +335,20 @@ impl EventParser {
     ///
     /// Returns `Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))`
     /// if the parser was waiting on an escape byte, or `None` otherwise.
+    ///
+    /// # Example
+    ///
+    /// ```
+    /// use term::{Event, EventParser, KeyCode, KeyEvent, Modifiers};
+    ///
+    /// let mut parser = EventParser::new();
+    /// parser.feed(b"\x1b");
+    /// assert!(parser.has_pending_escape());
+    /// assert_eq!(
+    ///     parser.flush_escape(),
+    ///     Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+    /// );
+    /// ```
     pub fn flush_escape(&mut self) -> Option<Event> {
         if self.state == ParserState::Escape {
             self.state = ParserState::Ground;
@@ -338,7 +365,7 @@ impl EventParser {
         self.state != ParserState::Ground
     }
 
-    #[cfg(not(any(target_os = "windows", target_os = "js")))]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     pub(crate) fn push_event(&mut self, ev: Event) {
         self.events.push_back(ev);
     }
@@ -942,11 +969,14 @@ mod platform {
         fn ReadConsoleInputW(h: usize, buf: *mut InputRecord, len: u32, read: *mut u32) -> i32;
     }
 
+    const ESC_TIMEOUT_MS: u64 = 25;
+
     pub(super) struct WinState {
         pub(super) queue: VecDeque<Event>,
         pub(super) prev_buttons: u32,
         pub(super) pending_surrogate: Option<u16>,
         pub(super) vt_parser: EventParser,
+        vt_esc_since: Option<Instant>,
     }
 
     impl WinState {
@@ -956,12 +986,52 @@ mod platform {
                 prev_buttons: 0,
                 pending_surrogate: None,
                 vt_parser: EventParser::new(),
+                vt_esc_since: None,
             }
         }
 
         pub(super) fn flush_vt_escape(&mut self) {
+            self.vt_esc_since = None;
             if let Some(ev) = self.vt_parser.flush_escape() {
                 self.queue.push_back(ev);
+            }
+        }
+
+        fn sync_vt_esc_timer(&mut self) {
+            if self.vt_parser.has_pending_escape() {
+                self.vt_esc_since = Some(Instant::now());
+            } else {
+                self.vt_esc_since = None;
+            }
+        }
+
+        fn maybe_flush_expired_vt_escape(&mut self) -> bool {
+            if !self.vt_parser.has_pending_escape() {
+                self.vt_esc_since = None;
+                return false;
+            }
+            if let Some(since) = self.vt_esc_since {
+                if since.elapsed() >= Duration::from_millis(ESC_TIMEOUT_MS) {
+                    self.flush_vt_escape();
+                    return true;
+                }
+            }
+            false
+        }
+
+        fn vt_esc_remaining_ms(&mut self) -> Option<u32> {
+            if !self.vt_parser.has_pending_escape() {
+                self.vt_esc_since = None;
+                return None;
+            }
+            let since = *self.vt_esc_since.get_or_insert_with(Instant::now);
+            let target = Duration::from_millis(ESC_TIMEOUT_MS);
+            let elapsed = since.elapsed();
+            if elapsed >= target {
+                Some(0)
+            } else {
+                let rem = (target - elapsed).as_millis();
+                Some(if rem == 0 { 1 } else { rem as u32 })
             }
         }
 
@@ -1027,6 +1097,7 @@ mod platform {
                         let encoded = ch.encode_utf8(&mut utf8);
                         self.vt_parser.feed(encoded.as_bytes());
                         self.drain_vt_events();
+                        self.sync_vt_esc_timer();
                     }
                 }
                 return;
@@ -1292,7 +1363,6 @@ mod platform {
             state.translate_record(buf[i]);
             i += 1;
         }
-        state.flush_vt_escape();
         Ok(())
     }
 
@@ -1311,32 +1381,35 @@ mod platform {
 
     pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
         let h = stdin_handle()?;
-        let mut guard = match STATE.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(WinState::new);
+        state.maybe_flush_expired_vt_escape();
         if !state.queue.is_empty() {
             return Ok(true);
         }
 
         let deadline = Instant::now() + timeout;
         loop {
-            let ms = remaining_ms(deadline);
-            let r = unsafe { WaitForSingleObject(h, ms) };
-            if r == WAIT_TIMEOUT {
-                return Ok(false);
+            if state.maybe_flush_expired_vt_escape() && !state.queue.is_empty() {
+                return Ok(true);
             }
+            let rem = remaining_ms(deadline);
+            let wait_ms = match state.vt_esc_remaining_ms() {
+                Some(esc_ms) if esc_ms < rem => esc_ms,
+                _ => rem,
+            };
+            let r = unsafe { WaitForSingleObject(h, wait_ms) };
             if r == WAIT_FAILED {
                 return Err(io::Error::last_os_error());
             }
             if r == WAIT_OBJECT_0 {
                 drain_available(h, state)?;
-                if !state.queue.is_empty() {
-                    return Ok(true);
-                }
             }
-            if ms == 0 || Instant::now() >= deadline {
+            state.maybe_flush_expired_vt_escape();
+            if !state.queue.is_empty() {
+                return Ok(true);
+            }
+            if rem == 0 || Instant::now() >= deadline {
                 return Ok(false);
             }
         }
@@ -1344,18 +1417,21 @@ mod platform {
 
     pub(super) fn read() -> io::Result<Event> {
         let h = stdin_handle()?;
-        let mut guard = match STATE.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(WinState::new);
         loop {
+            state.maybe_flush_expired_vt_escape();
             if let Some(ev) = state.queue.pop_front() {
                 return Ok(ev);
             }
-            let r = unsafe { WaitForSingleObject(h, INFINITE) };
+            let wait_ms = state.vt_esc_remaining_ms().unwrap_or(INFINITE);
+            let r = unsafe { WaitForSingleObject(h, wait_ms) };
             if r == WAIT_FAILED {
                 return Err(io::Error::last_os_error());
+            }
+            if r == WAIT_TIMEOUT {
+                state.flush_vt_escape();
+                continue;
             }
             let mut buf = [InputRecord::zeroed(); 32];
             let mut count: u32 = 0;
@@ -1367,12 +1443,11 @@ mod platform {
                 state.translate_record(buf[i]);
                 i += 1;
             }
-            state.flush_vt_escape();
         }
     }
 }
 
-#[cfg(not(any(target_os = "windows", target_os = "js")))]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod platform {
     use std::{
         io,
@@ -1394,13 +1469,63 @@ mod platform {
     const F_SETFL: i32 = 4;
     const F_SETFD: i32 = 2;
     const FD_CLOEXEC: i32 = 1;
-    const ESC_TIMEOUT_MS: i32 = 25;
+    const ESC_TIMEOUT_MS: u64 = 25;
 
     #[cfg(target_os = "macos")]
     const O_NONBLOCK: i32 = 0x0004;
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
     const O_NONBLOCK: i32 = 0x0800;
+
+    #[cfg(target_os = "macos")]
+    const SA_RESTART: i32 = 0x0002;
+
+    #[cfg(target_os = "linux")]
+    const SA_RESTART: i32 = 0x1000_0000;
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct SigAction {
+        sa_handler: usize,
+        sa_mask: u32,
+        sa_flags: i32,
+    }
+
+    #[cfg(target_os = "macos")]
+    impl SigAction {
+        fn new(handler: usize) -> SigAction {
+            SigAction {
+                sa_handler: handler,
+                sa_mask: 0,
+                sa_flags: SA_RESTART,
+            }
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[repr(C)]
+    #[derive(Copy, Clone)]
+    pub(super) struct SigAction {
+        sa_handler: usize,
+        sa_mask: [u64; 16],
+        sa_flags: i32,
+        _pad: i32,
+        sa_restorer: usize,
+    }
+
+    #[cfg(target_os = "linux")]
+    impl SigAction {
+        fn new(handler: usize) -> SigAction {
+            SigAction {
+                sa_handler: handler,
+                sa_mask: [0; 16],
+                sa_flags: SA_RESTART,
+                _pad: 0,
+                sa_restorer: 0,
+            }
+        }
+    }
 
     #[repr(C)]
     #[derive(Copy, Clone)]
@@ -1419,7 +1544,7 @@ mod platform {
         fn c_write(fd: i32, buf: *const u8, count: usize) -> isize;
         fn pipe(fds: *mut i32) -> i32;
         fn fcntl(fd: i32, cmd: i32, ...) -> i32;
-        fn signal(sig: i32, handler: usize) -> usize;
+        fn sigaction(sig: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
     }
 
     static WINCH_INIT: Once = Once::new();
@@ -1454,8 +1579,13 @@ mod platform {
                 set_nonblock_cloexec(fds[1]);
                 WINCH_READ_FD.store(fds[0], Ordering::Release);
                 WINCH_WRITE_FD.store(fds[1], Ordering::Release);
+                let act = SigAction::new(handle_sigwinch as usize);
                 unsafe {
-                    signal(SIGWINCH, handle_sigwinch as usize);
+                    let _ = sigaction(
+                        SIGWINCH,
+                        &act as *const SigAction,
+                        std::ptr::null_mut::<SigAction>(),
+                    );
                 }
             }
         });
@@ -1474,6 +1604,7 @@ mod platform {
     struct UnixState {
         parser: EventParser,
         last_size: Option<(u16, u16)>,
+        esc_since: Option<Instant>,
     }
 
     impl UnixState {
@@ -1481,6 +1612,48 @@ mod platform {
             UnixState {
                 parser: EventParser::new(),
                 last_size: crate::detect::size(),
+                esc_since: None,
+            }
+        }
+
+        fn sync_esc_timer(&mut self) {
+            if self.parser.has_pending_escape() {
+                self.esc_since = Some(Instant::now());
+            } else {
+                self.esc_since = None;
+            }
+        }
+
+        fn maybe_flush_expired_escape(&mut self) -> bool {
+            if !self.parser.has_pending_escape() {
+                self.esc_since = None;
+                return false;
+            }
+            if let Some(since) = self.esc_since {
+                if since.elapsed() >= Duration::from_millis(ESC_TIMEOUT_MS) {
+                    self.esc_since = None;
+                    if let Some(ev) = self.parser.flush_escape() {
+                        self.parser.push_event(ev);
+                        return true;
+                    }
+                }
+            }
+            false
+        }
+
+        fn esc_remaining_ms(&mut self) -> Option<i32> {
+            if !self.parser.has_pending_escape() {
+                self.esc_since = None;
+                return None;
+            }
+            let since = *self.esc_since.get_or_insert_with(Instant::now);
+            let target = Duration::from_millis(ESC_TIMEOUT_MS);
+            let elapsed = since.elapsed();
+            if elapsed >= target {
+                Some(0)
+            } else {
+                let rem = (target - elapsed).as_millis();
+                Some(if rem == 0 { 1 } else { rem as i32 })
             }
         }
 
@@ -1532,21 +1705,27 @@ mod platform {
         Ok((stdin_ready, winch_ready))
     }
 
-    fn read_stdin_into(parser: &mut EventParser) -> io::Result<bool> {
+    enum ReadOutcome {
+        Bytes,
+        Eof,
+        Retry,
+    }
+
+    fn read_stdin_into(parser: &mut EventParser) -> io::Result<ReadOutcome> {
         let mut buf = [0u8; 256];
         let n = unsafe { c_read(STDIN_FILENO, buf.as_mut_ptr(), buf.len()) };
         if n < 0 {
             let err = io::Error::last_os_error();
             if err.kind() == io::ErrorKind::Interrupted || err.kind() == io::ErrorKind::WouldBlock {
-                return Ok(true);
+                return Ok(ReadOutcome::Retry);
             }
             return Err(err);
         }
         if n == 0 {
-            return Ok(false);
+            return Ok(ReadOutcome::Eof);
         }
         parser.feed(&buf[..n as usize]);
-        Ok(true)
+        Ok(ReadOutcome::Bytes)
     }
 
     fn remaining_ms(deadline: Instant) -> i32 {
@@ -1564,23 +1743,22 @@ mod platform {
 
     pub(super) fn poll(timeout: Duration) -> io::Result<bool> {
         ensure_sigwinch();
-        let mut guard = match STATE.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(UnixState::new);
+        state.maybe_flush_expired_escape();
         if state.parser.has_pending_event() {
             return Ok(true);
         }
 
         let deadline = Instant::now() + timeout;
         loop {
+            if state.maybe_flush_expired_escape() {
+                return Ok(true);
+            }
             let rem = remaining_ms(deadline);
-            let waiting_esc = state.parser.has_pending_escape();
-            let wait_ms = if waiting_esc && rem > ESC_TIMEOUT_MS {
-                ESC_TIMEOUT_MS
-            } else {
-                rem
+            let wait_ms = match state.esc_remaining_ms() {
+                Some(esc_ms) if esc_ms < rem => esc_ms,
+                _ => rem,
             };
 
             let (stdin_ready, winch_ready) = wait_fds(wait_ms)?;
@@ -1588,27 +1766,29 @@ mod platform {
                 return Ok(true);
             }
             if stdin_ready {
-                let got_data = read_stdin_into(&mut state.parser)?;
-                if !got_data {
-                    if let Some(ev) = state.parser.flush_escape() {
-                        state.parser.push_event(ev);
+                match read_stdin_into(&mut state.parser)? {
+                    ReadOutcome::Eof => {
+                        state.esc_since = None;
+                        if let Some(ev) = state.parser.flush_escape() {
+                            state.parser.push_event(ev);
+                        }
                         return Ok(true);
                     }
-                    return Ok(true);
+                    ReadOutcome::Bytes => {
+                        state.sync_esc_timer();
+                        if state.parser.has_pending_event() {
+                            return Ok(true);
+                        }
+                        continue;
+                    }
+                    ReadOutcome::Retry => {}
                 }
-                if state.parser.has_pending_event() {
-                    return Ok(true);
-                }
-                continue;
             }
             if state.check_resize(false) {
                 return Ok(true);
             }
-            if waiting_esc && rem >= ESC_TIMEOUT_MS {
-                if let Some(ev) = state.parser.flush_escape() {
-                    state.parser.push_event(ev);
-                    return Ok(true);
-                }
+            if state.maybe_flush_expired_escape() {
+                return Ok(true);
             }
             if rem == 0 || Instant::now() >= deadline {
                 return Ok(false);
@@ -1618,43 +1798,42 @@ mod platform {
 
     pub(super) fn read() -> io::Result<Event> {
         ensure_sigwinch();
-        let mut guard = match STATE.lock() {
-            Ok(g) => g,
-            Err(e) => e.into_inner(),
-        };
+        let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
         let state = guard.get_or_insert_with(UnixState::new);
         loop {
+            state.maybe_flush_expired_escape();
             if let Some(ev) = state.parser.next_event() {
                 return Ok(ev);
             }
 
-            let waiting_esc = state.parser.has_pending_escape();
-            let wait_ms = if waiting_esc { ESC_TIMEOUT_MS } else { -1 };
+            let wait_ms = state.esc_remaining_ms().unwrap_or(-1);
             let (stdin_ready, winch_ready) = wait_fds(wait_ms)?;
 
             if winch_ready {
                 let _ = state.check_resize(true);
             }
             if stdin_ready {
-                let got_data = read_stdin_into(&mut state.parser)?;
-                if !got_data {
-                    if let Some(ev) = state.parser.flush_escape() {
-                        return Ok(ev);
+                match read_stdin_into(&mut state.parser)? {
+                    ReadOutcome::Eof => {
+                        state.esc_since = None;
+                        if let Some(ev) = state.parser.flush_escape() {
+                            return Ok(ev);
+                        }
+                        return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
                     }
-                    return Err(io::Error::from(io::ErrorKind::UnexpectedEof));
+                    ReadOutcome::Bytes => {
+                        state.sync_esc_timer();
+                    }
+                    ReadOutcome::Retry => {}
                 }
-            } else if waiting_esc {
-                if let Some(ev) = state.parser.flush_escape() {
-                    return Ok(ev);
-                }
-            } else {
+            } else if !state.maybe_flush_expired_escape() {
                 let _ = state.check_resize(false);
             }
         }
     }
 }
 
-#[cfg(target_os = "js")]
+#[cfg(not(any(target_os = "windows", target_os = "linux", target_os = "macos")))]
 mod platform {
     use std::{io, time::Duration};
 
@@ -2203,5 +2382,48 @@ mod tests {
                 Event::Paste(String::from("hi")),
             ]
         );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn windows_conpty_split_vt_sequence_not_prematurely_flushed() {
+        let mut st = platform::WinState::new();
+        // Batch 1 ends right after leading ESC (0x1B).
+        st.translate_record(platform::InputRecord {
+            event_type: platform::KEY_EVENT,
+            _pad: 0,
+            data: [1, 1, 0x1Bu32 << 16, 0],
+        });
+        assert!(st.queue.is_empty());
+        assert!(st.vt_parser.has_pending_escape());
+
+        // Batch 2 delivers the rest of Kitty CSI u Ctrl+Q (`[113;5u`).
+        for &b in b"[113;5u".iter() {
+            st.translate_record(platform::InputRecord {
+                event_type: platform::KEY_EVENT,
+                _pad: 0,
+                data: [1, 1, (b as u32) << 16, 0],
+            });
+        }
+        assert_eq!(
+            st.queue.pop_front(),
+            Some(Event::Key(KeyEvent::new(
+                KeyCode::Char('q'),
+                Modifiers::CONTROL
+            )))
+        );
+        assert!(st.queue.is_empty());
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_sigaction_layout_size() {
+        assert_eq!(std::mem::size_of::<platform::SigAction>(), 16);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sigaction_layout_size() {
+        assert_eq!(std::mem::size_of::<platform::SigAction>(), 152);
     }
 }

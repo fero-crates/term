@@ -1,0 +1,102 @@
+use term::{
+    Color, ColorChoice, ColorLevel, Event, EventParser, KeyCode, KeyEvent, Modifiers, MouseButton,
+    MouseEvent, MouseEventKind, RawModeGuard, Stream, Style, Styled, Stylize, control, detect,
+};
+
+#[test]
+fn style_styled_and_stylize_parity() {
+    let s1 = Style::new()
+        .fg(Color::Rgb(12, 34, 56))
+        .on_ansi256(240)
+        .bold()
+        .blink()
+        .paint("alert");
+    let s2 = format!(
+        "{}",
+        Styled::new("alert")
+            .rgb(12, 34, 56)
+            .on_ansi256(240)
+            .bold()
+            .blink()
+    );
+    let s3 = format!(
+        "{}",
+        "alert".rgb(12, 34, 56).on_ansi256(240).bold().blink()
+    );
+    assert_eq!(s1, s2);
+    assert_eq!(s2, s3);
+    assert_eq!(Style::strip_ansi(s1.as_str()), "alert");
+    assert_eq!(Style::visible_len(s1.as_str()), 5);
+
+    let hidden = format!("{}", "secret".ansi256(99).on_rgb(1, 2, 3).hidden());
+    assert_eq!(hidden, "\x1b[8;38;5;99;48;2;1;2;3msecret\x1b[0m");
+    assert_eq!(Style::strip_ansi(hidden.as_str()), "secret");
+}
+
+#[test]
+fn color_choice_parse_from_str_and_default() {
+    assert_eq!(ColorChoice::default(), ColorChoice::Auto);
+    assert_eq!(ColorChoice::parse("auto").unwrap(), ColorChoice::Auto);
+    assert_eq!("ALWAYS".parse::<ColorChoice>().unwrap(), ColorChoice::Always);
+    assert_eq!("never".parse::<ColorChoice>().unwrap(), ColorChoice::Never);
+
+    let err = "unknown".parse::<ColorChoice>().unwrap_err();
+    assert!(err.to_string().contains("unknown"));
+    assert!(!detect::should_color(Stream::Stdout, ColorChoice::Never));
+    assert!(detect::should_color(Stream::Stdout, ColorChoice::Always));
+    assert!(ColorLevel::TrueColor.has_truecolor());
+}
+
+#[test]
+fn control_sequences_and_ansi_stripping() {
+    let link = control::hyperlink("https://fero-lang.github.io/", "Fero");
+    assert_eq!(Style::strip_ansi(link.as_str()), "Fero");
+    assert_eq!(Style::visible_len(link.as_str()), 4);
+    assert_eq!(control::move_to(10, 4), "\x1b[4;10H");
+    assert_eq!(control::set_title("demo"), "\x1b]0;demo\x07");
+}
+
+#[test]
+fn event_parser_end_to_end() {
+    let mut parser = EventParser::new();
+    parser.feed(b"a\x1b[1;5C\x1b[105;5u\x1b[<0;4;7M\x1b[200~hello\x1b[201~\x1b[I\x1b");
+
+    assert_eq!(
+        parser.next_event(),
+        Some(Event::Key(KeyEvent::new(KeyCode::Char('a'), Modifiers::NONE)))
+    );
+    assert_eq!(
+        parser.next_event(),
+        Some(Event::Key(KeyEvent::new(KeyCode::Right, Modifiers::CONTROL)))
+    );
+    assert_eq!(
+        parser.next_event(),
+        Some(Event::Key(KeyEvent::new(
+            KeyCode::Char('i'),
+            Modifiers::CONTROL
+        )))
+    );
+    assert_eq!(
+        parser.next_event(),
+        Some(Event::Mouse(MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            col: 3,
+            row: 6,
+            modifiers: Modifiers::NONE,
+        }))
+    );
+    assert_eq!(parser.next_event(), Some(Event::Paste(String::from("hello"))));
+    assert_eq!(parser.next_event(), Some(Event::FocusGained));
+    assert_eq!(parser.next_event(), None);
+    assert!(parser.has_pending_escape());
+    assert_eq!(
+        parser.flush_escape(),
+        Some(Event::Key(KeyEvent::new(KeyCode::Esc, Modifiers::NONE)))
+    );
+}
+
+#[test]
+fn raw_mode_initial_state() {
+    assert!(!RawModeGuard::is_enabled());
+    assert!(RawModeGuard::disable().is_ok());
+}

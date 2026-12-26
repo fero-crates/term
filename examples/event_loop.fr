@@ -1,0 +1,59 @@
+//! Interactive raw-mode terminal event inspector (keys, mouse, resize, paste, focus).
+//!
+//! Press `Esc` or `Ctrl+C` to exit cleanly.
+
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
+
+use term::{Event, KeyCode, Modifiers, RawModeGuard, Stream, control, detect, event};
+
+struct InputModesGuard;
+
+impl Drop for InputModesGuard {
+    fn drop(&mut self) {
+        let mut out = io::stdout();
+        let _ = write!(out, "{}", control::input_modes_disable());
+        let _ = out.flush();
+    }
+}
+
+fn run() -> io::Result<()> {
+    if !detect::is_terminal(Stream::Stdin) {
+        println!("Not attached to an interactive terminal; run directly in a TTY.");
+        return Ok(());
+    }
+
+    let _raw = RawModeGuard::enter()?;
+    let mut out = io::stdout();
+    write!(out, "{}", control::input_modes_enable())?;
+    write!(
+        out,
+        "Listening for terminal events (press Esc or Ctrl+C to quit)...\r\n"
+    )?;
+    out.flush()?;
+    let _modes = InputModesGuard;
+
+    loop {
+        if event::poll(Duration::from_millis(100))? {
+            let ev = event::read()?;
+            write!(out, "{:?}\r\n", ev)?;
+            out.flush()?;
+            if let Event::Key(k) = ev {
+                if k.code == KeyCode::Esc
+                    || (k.code == KeyCode::Char('c') && k.modifiers.contains(Modifiers::CONTROL))
+                {
+                    break;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn main() {
+    if let Err(err) = run() {
+        eprintln!("event_loop error: {}", err);
+    }
+}

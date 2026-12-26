@@ -1,0 +1,49 @@
+use std::bench::{Bencher, black_box};
+
+use term::{EventParser, Style, control};
+
+#[bench]
+fn bench_event_parser_feed(b: &mut Bencher) {
+    let stream = b"hello world\x1b[1;5C\x1b[105;5u\x1b[<0;12;34M\x1b[<35;15;6M\x1b[200~pasted text\x1b[201~\x1b[I";
+    b.set_bytes(stream.len() as u64);
+    b.iter(|| {
+        let mut parser = EventParser::new();
+        parser.feed(black_box(stream));
+        let mut count: usize = 0;
+        while let Some(ev) = parser.next_event() {
+            let _ = black_box(ev);
+            count += 1;
+        }
+        count
+    });
+}
+
+#[bench]
+fn bench_style_prefix(b: &mut Bencher) {
+    let style = Style::new()
+        .rgb(240, 120, 60)
+        .on_ansi256(236)
+        .bold()
+        .underline();
+    b.iter(|| black_box(style).prefix());
+}
+
+#[bench]
+fn bench_style_paint(b: &mut Bencher) {
+    let style = Style::new().rgb(100, 200, 255).on_black().bold().italic();
+    let text = "diagnostic: unexpected token while parsing expression";
+    b.set_bytes(text.len() as u64);
+    b.iter(|| black_box(style).paint(black_box(text)));
+}
+
+#[bench]
+fn bench_strip_ansi(b: &mut Bencher) {
+    let styled = format!(
+        "{} {} {}",
+        Style::new().red().bold().paint("error[E0001]:"),
+        Style::new().rgb(180, 220, 255).paint("mismatched types"),
+        control::hyperlink("https://fero-lang.github.io/", "docs"),
+    );
+    b.set_bytes(styled.len() as u64);
+    b.iter(|| Style::strip_ansi(black_box(styled.as_str())));
+}

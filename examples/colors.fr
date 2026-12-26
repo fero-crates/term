@@ -1,0 +1,62 @@
+//! Demonstrates ANSI 16/256/RGB styling, TTY/color detection, and OSC 8 hyperlinks.
+
+use term::{Color, Stream, Style, Stylize, control, detect};
+
+fn main() {
+    let is_tty = detect::is_terminal(Stream::Stdout);
+    let level = detect::color_level(Stream::Stdout);
+    let use_color = detect::supports_color(Stream::Stdout);
+
+    println!("stdout is_terminal: {}", is_tty);
+    println!("detected color_level: {:?}", level);
+    if let Some((cols, rows)) = detect::size() {
+        println!("terminal size: {}x{}", cols, rows);
+    }
+
+    println!();
+    println!("{}", "Standard 16-color styles:".bold().when(use_color));
+    let header = Style::new().fg(Color::Cyan).bold();
+    println!("  {}", header.paint_if(use_color, "info: build started"));
+    println!("  {}", "ok: all checks passed".green().bold().when(use_color));
+    println!(
+        "  {}",
+        "warn: deprecated flag".yellow().underline().when(use_color)
+    );
+    println!(
+        "  {}",
+        "error: connection refused".red().on_black().bold().when(use_color)
+    );
+
+    println!();
+    println!("{}", "256-color & 24-bit RGB palette:".bold().when(use_color));
+    let mut row = String::new();
+    for i in 0..16u8 {
+        let idx = 196u8.wrapping_add(i);
+        let swatch = Style::new().on_ansi256(idx).paint_if(use_color, "  ");
+        row.push_str(swatch.as_str());
+    }
+    println!("  256: {}", row);
+
+    let mut rgb_row = String::new();
+    for step in 0..16u8 {
+        let r = step * 16;
+        let g = 255 - step * 16;
+        let b = 160;
+        let swatch = Style::new().on_rgb(r, g, b).paint_if(use_color, "  ");
+        rgb_row.push_str(swatch.as_str());
+    }
+    println!("  RGB: {}", rgb_row);
+
+    println!();
+    let link = control::hyperlink("https://fero-lang.github.io/", "Fero Website");
+    let visible = Style::visible_len(link.as_str());
+    println!(
+        "OSC 8 hyperlink: {} (visible length: {})",
+        if use_color {
+            link
+        } else {
+            Style::strip_ansi(link.as_str())
+        },
+        visible
+    );
+}
